@@ -31,7 +31,7 @@ import java.util.zip.ZipFile
 
 enum class BookFormat(val extension: String) { EPUB("epub"), CBR("cbr"), FB2("fb2"), CBZ("cbz") }
 
-internal enum class LibrarySection { BOOKS, COMICS }
+internal enum class LibrarySection { BOOKS, COMICS, MANGA }
 internal val BookFormat.isComic: Boolean get() = this == BookFormat.CBR || this == BookFormat.CBZ
 internal val BookFormat.section: LibrarySection
     get() = if (isComic) LibrarySection.COMICS else LibrarySection.BOOKS
@@ -153,6 +153,61 @@ class BookRepository(context: Context) {
         }
     }
 
+    internal fun comicInfoRtl(id: String): Boolean? {
+        val data = storage.getString("book:$id", null) ?: return null
+        val json = JSONObject(data)
+        return if (json.has("rtl")) json.optBoolean("rtl") else null
+    }
+
+    internal fun comicRtlOverride(id: String): Boolean? =
+        if (storage.contains("comicRtl:$id")) storage.getBoolean("comicRtl:$id", false) else null
+
+    internal fun saveComicRtlOverride(id: String, rtl: Boolean) = synchronized(bookDataLock) {
+        if (storage.contains("book:$id")) storage.edit().putBoolean("comicRtl:$id", rtl).apply()
+    }
+
+    internal fun comicChapters(id: String): List<ComicChapter> = synchronized(bookDataLock) {
+        val data = storage.getString("book:$id", null) ?: return@synchronized emptyList()
+        val json = JSONObject(data)
+        if (json.has("chapters")) {
+            return@synchronized parseChapters(json.optJSONArray("chapters"))
+        }
+        val format = BookFormat.entries.firstOrNull { it.name == json.optString("format") } ?: return@synchronized emptyList()
+        if (!format.isComic) return@synchronized emptyList()
+        val archiveFile = file(id, format)
+        if (!archiveFile.isFile) return@synchronized emptyList()
+        val indexed = ComicArchive.readChapters(archiveFile, format)
+        json.put("chapters", serializeChapters(indexed))
+        storage.edit().putString("book:$id", json.toString()).apply()
+        indexed
+    }
+
+    private fun serializeChapters(chapters: List<ComicChapter>): JSONArray = JSONArray().apply {
+        chapters.forEach { chapter ->
+            put(
+                JSONObject()
+                    .put("title", chapter.title)
+                    .put("startPage", chapter.startPage)
+                    .put("pageCount", chapter.pageCount),
+            )
+        }
+    }
+
+    private fun parseChapters(array: JSONArray?): List<ComicChapter> {
+        if (array == null) return emptyList()
+        return buildList {
+            for (index in 0 until array.length()) {
+                val entry = array.optJSONObject(index) ?: continue
+                val title = entry.optString("title").takeIf { it.isNotBlank() } ?: continue
+                val startPage = entry.optInt("startPage", -1)
+                val pageCount = entry.optInt("pageCount", 0)
+                if (startPage >= 0 && pageCount > 0) {
+                    add(ComicChapter(title = title, startPage = startPage, pageCount = pageCount))
+                }
+            }
+        }
+    }
+
     internal suspend fun comicPage(id: String, index: Int, target: Int, sharperThan: Int = 0): Bitmap? = withContext(Dispatchers.IO) {
         ComicArchive.decode(ComicArchive.pageFile(comicFolder(id), index), target, sharperThan)
     }
@@ -209,11 +264,19 @@ class BookRepository(context: Context) {
                 original.length() == size && sameBytes(temp, original, size)
             }?.let { throw DuplicateBookException(it) }
             var pageCount = 0
+            var comicInfo: ComicInfo? = null
+            var comicChapters: List<ComicChapter> = emptyList()
             val imported = when (format) {
                 BookFormat.CBR, BookFormat.CBZ -> {
-                    pageCount = ComicArchive.unpack(temp, pages, artwork, format)
+                    val unpacked = ComicArchive.unpack(temp, pages, artwork, format)
+                    pageCount = unpacked.pageCount
+                    comicInfo = unpacked.info
+                    comicChapters = unpacked.chapters
                     if (!temp.renameTo(control)) throw IOException()
-                    Book(id, name.ifBlank { app.getString(com.example.readly.R.string.comic_untitled) }, "", format)
+                    val fallback = name.ifBlank { app.getString(com.example.readly.R.string.comic_untitled) }
+                    val title = comicInfo?.displayTitle(fallback) ?: fallback
+                    val author = comicInfo?.displayAuthor().orEmpty()
+                    Book(id, title, author, format)
                 }
                 BookFormat.EPUB, BookFormat.FB2 -> {
                     val document = if (format == BookFormat.FB2) {
@@ -238,7 +301,13 @@ class BookRepository(context: Context) {
             }
             val json = JSONObject().put("title", imported.title).put("author", imported.author)
                 .put("format", format.name)
-            if (format.isComic) json.put("pageCount", pageCount)
+            if (format.isComic) {
+                json.put("pageCount", pageCount)
+                json.put("chapters", serializeChapters(comicChapters))
+                comicInfo?.series?.let { json.put("series", it) }
+                comicInfo?.number?.let { json.put("number", it) }
+                comicInfo?.mangaRtl?.let { json.put("rtl", it) }
+            }
             saved = storage.edit().putString("book:$id", json.toString()).commit()
             if (!saved) throw IOException()
             return imported
@@ -283,7 +352,7 @@ class BookRepository(context: Context) {
             synchronized(bookDataLock) {
                 if (storage.contains("book:$id") && !storage.edit()
                         .remove("book:$id").remove("position:$id").remove("marks:$id")
-                        .remove("comicPosition:$id").remove("comicBookmarks:$id")
+                        .remove("comicPosition:$id").remove("comicBookmarks:$id").remove("comicRtl:$id")
                         .remove("lastRead:$id").remove("favorite:$id").remove("completed:$id")
                         .putBoolean("deleted:$id", true).commit()
                 ) throw IOException()

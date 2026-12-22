@@ -17,6 +17,7 @@
         <activity android:name=".feature.profile.ProfileActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".feature.reader.ReaderActivity" android:exported="false" />
         <activity android:name=".feature.reader.ComicReaderActivity" android:exported="false" />
+        <activity android:name=".feature.manga.MangaReaderActivity" android:exported="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

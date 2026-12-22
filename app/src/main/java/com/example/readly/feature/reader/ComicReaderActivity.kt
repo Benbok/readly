@@ -27,6 +27,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
@@ -35,9 +36,13 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -46,6 +51,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -80,7 +86,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -104,6 +112,7 @@ import com.example.readly.R
 import com.example.readly.data.library.AppThemeStore
 import com.example.readly.data.library.Book
 import com.example.readly.data.library.BookRepository
+import com.example.readly.data.library.ComicChapter
 import com.example.readly.data.library.isComic
 import com.example.readly.ui.theme.AppPalette
 import com.example.readly.ui.theme.AppThemeMode
@@ -120,6 +129,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.time.Duration.Companion.seconds
 
 class ComicReaderActivity : ComponentActivity() {
     private lateinit var model: ComicReaderModel
@@ -156,10 +166,11 @@ class ComicReaderActivity : ComponentActivity() {
     private fun shouldHandleVolumeKeys(): Boolean =
         hasComic && !sheetOpen && model.settings.volumeKeyNavigation
 
+    private fun isVolumeKey(keyCode: Int): Boolean =
+        keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (shouldHandleVolumeKeys() &&
-            (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP)
-        ) {
+        if (shouldHandleVolumeKeys() && isVolumeKey(keyCode)) {
             if (event.repeatCount == 0) {
                 model.requestPageTurn(
                     if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) PageTurnDirection.FORWARD
@@ -171,17 +182,12 @@ class ComicReaderActivity : ComponentActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
-    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        if (shouldHandleVolumeKeys() &&
-            (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP)
-        ) {
-            return true
-        }
-        return super.onKeyUp(keyCode, event)
-    }
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        (shouldHandleVolumeKeys() && isVolumeKey(keyCode)) || super.onKeyUp(keyCode, event)
 }
 
 private enum class ComicSheet(val title: Int) {
+    CHAPTERS(R.string.manga_chapters),
     PAGES(R.string.comic_pages),
     BOOKMARKS(R.string.bookmarks),
     SETTINGS(R.string.comic_settings_title),
@@ -195,7 +201,15 @@ internal enum class ComicFitMode(val label: Int, val shortLabel: Int = label) {
     FILL_SCREEN(R.string.comic_fit_fill),
 }
 
-internal data class Comic(val book: Book, val pages: Int, val initialPage: Int)
+internal data class Comic(
+    val book: Book,
+    val pages: Int,
+    val initialPage: Int,
+    val chapters: List<ComicChapter> = emptyList(),
+) {
+    fun chapterFor(page: Int): ComicChapter? =
+        chapters.firstOrNull { page in it.startPage..it.endPage }
+}
 
 internal data class ComicSettings(
     val edgeTapNavigation: Boolean = true,
@@ -234,6 +248,9 @@ internal class ComicReaderModel(app: Application) : AndroidViewModel(app) {
 
     var settings by mutableStateOf(ComicSettings.from(repository.comicSettings()))
         private set
+    var rtl by mutableStateOf(settings.rtl)
+        private set
+    private var hasBookRtl = false
     var bookmarks by mutableStateOf<List<Int>>(emptyList())
         private set
 
@@ -245,6 +262,15 @@ internal class ComicReaderModel(app: Application) : AndroidViewModel(app) {
         repository.saveComicSettings(next.toJson())
     }
 
+    fun updateRtl(comic: Comic, nextRtl: Boolean) {
+        rtl = nextRtl
+        if (hasBookRtl) {
+            repository.saveComicRtlOverride(comic.book.id, nextRtl)
+        } else {
+            updateSettings(settings.copy(rtl = nextRtl))
+        }
+    }
+
     fun requestPageTurn(direction: PageTurnDirection) {
         _pageTurns.tryEmit(direction)
     }
@@ -252,8 +278,14 @@ internal class ComicReaderModel(app: Application) : AndroidViewModel(app) {
     fun load(id: String): Comic? {
         val book = repository.book(id)?.takeIf { it.format.isComic } ?: return null
         val pages = repository.comicPageCount(id).takeIf { it > 0 } ?: return null
+        val infoRtl = repository.comicInfoRtl(id)
+        hasBookRtl = infoRtl != null
+        rtl = repository.comicRtlOverride(id) ?: infoRtl ?: settings.rtl
+        val chapters = repository.comicChapters(id).filter {
+            it.startPage in 0 until pages && it.pageCount > 0 && it.endPage < pages
+        }
         bookmarks = repository.comicBookmarks(id).filter { it in 0 until pages }
-        return Comic(book, pages, repository.comicPosition(id).coerceIn(0, pages - 1))
+        return Comic(book, pages, repository.comicPosition(id).coerceIn(0, pages - 1), chapters)
     }
 
     fun addBookmark(comic: Comic, page: Int) {
@@ -269,7 +301,7 @@ internal class ComicReaderModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun thumbnail(comic: Comic, index: Int): Bitmap? {
         val key = comic.book.id to index
-        thumbnails.get(key)?.let { return it }
+        thumbnails[key]?.let { return it }
         return repository.comicPage(comic.book.id, index, COMIC_THUMBNAIL_TARGET_PX)?.also {
             thumbnails.put(key, it)
         }
@@ -332,7 +364,7 @@ private fun ComicReader(
     }
     LaunchedEffect(controls, sheet, pendingPage != null) {
         if (controls && sheet == null && pendingPage == null) {
-            delay(5_000)
+            delay(5.seconds)
             controls = false
         }
     }
@@ -377,7 +409,7 @@ private fun ComicReader(
         HorizontalPager(
             state = pager,
             modifier = Modifier.fillMaxSize(),
-            reverseLayout = comicSettings.rtl,
+            reverseLayout = model.rtl,
             userScrollEnabled = horizontalLockedPage == null,
         ) { index ->
             val label = stringResource(R.string.comic_page_number, index + 1, comic.pages)
@@ -393,7 +425,7 @@ private fun ComicReader(
                         toggleLabel = toggle,
                         isCurrentPage = pager.currentPage == index,
                         isPagerScrolling = pager.isScrollInProgress,
-                        rtl = comicSettings.rtl,
+                        rtl = model.rtl,
                         fitMode = comicSettings.fitMode,
                         edgeTapNavigation = comicSettings.edgeTapNavigation,
                         onToggleControls = { controls = !controls },
@@ -405,8 +437,7 @@ private fun ComicReader(
                                 horizontalLockedPage = null
                             }
                         },
-                        loadDetail = { sharperThan -> model.bitmap(comic, index, target = 2048, sharperThan = sharperThan) },
-                    )
+                    ) { sharperThan -> model.bitmap(comic, index, target = 2048, sharperThan = sharperThan) }
                     else -> Box(
                         Modifier.fillMaxSize()
                             .safeDrawingPadding()
@@ -454,14 +485,25 @@ private fun ComicReader(
                         tint = scheme.onBackground,
                     )
                 }
-                Text(
-                    comic.book.title,
-                    Modifier.weight(1f),
-                    color = scheme.onBackground,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.titleMedium,
-                )
+                val currentChapter = comic.chapterFor(pager.currentPage)
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        comic.book.title,
+                        color = scheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    currentChapter?.let { chapter ->
+                        Text(
+                            chapter.title,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
             }
         }
         AnimatedVisibility(
@@ -513,7 +555,10 @@ private fun ComicReader(
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                ComicReaderActions(scheme.onBackground) { action ->
+                ComicReaderActions(
+                    ink = scheme.onBackground,
+                    hasChapters = comic.chapters.isNotEmpty(),
+                ) { action ->
                     sheet = action
                 }
             }
@@ -553,6 +598,16 @@ private fun ComicReader(
                 },
             ) {
                 when (activeSheet) {
+                    ComicSheet.CHAPTERS -> ComicChaptersSheet(
+                        chapters = comic.chapters,
+                        currentPage = pager.currentPage,
+                        bookmarks = bookmarks,
+                        onSelect = { page ->
+                            goToPage(page, false)
+                            sheet = null
+                            controls = false
+                        },
+                    )
                     ComicSheet.PAGES -> ComicPagesSheet(
                         comic = comic,
                         model = model,
@@ -579,6 +634,7 @@ private fun ComicReader(
                     ComicSheet.SETTINGS -> ComicSettingsSheet(
                         themeSettings = themeSettings,
                         comicSettings = comicSettings,
+                        rtl = model.rtl,
                         activeSlider = activeSlider,
                         onActiveSliderChange = { slider, dragging ->
                             if (dragging) activeSlider = slider
@@ -586,6 +642,7 @@ private fun ComicReader(
                         },
                         onThemeChange = { next -> AppThemeStore.update(context, next) },
                         onComicSettingsChange = model::updateSettings,
+                        onRtlChange = { model.updateRtl(comic, it) },
                     )
                 }
             }
@@ -593,17 +650,25 @@ private fun ComicReader(
     }
 }
 
-private val comicActions = listOf(
+private val comicActionsWithChapters = listOf(
+    ComicSheet.CHAPTERS to R.drawable.ic_reader_contents,
+    ComicSheet.PAGES to R.drawable.ic_full_space_switch,
+    ComicSheet.BOOKMARKS to R.drawable.ic_reader_bookmark,
+    ComicSheet.SETTINGS to R.drawable.ic_reader_settings,
+)
+
+private val comicActionsWithoutChapters = listOf(
     ComicSheet.PAGES to R.drawable.ic_reader_contents,
     ComicSheet.BOOKMARKS to R.drawable.ic_reader_bookmark,
     ComicSheet.SETTINGS to R.drawable.ic_reader_settings,
 )
 
 @Composable
-private fun ComicReaderActions(ink: Color, onClick: (ComicSheet) -> Unit) {
+private fun ComicReaderActions(ink: Color, hasChapters: Boolean, onClick: (ComicSheet) -> Unit) {
     val style = MaterialTheme.typography.labelMedium
+    val actions = if (hasChapters) comicActionsWithChapters else comicActionsWithoutChapters
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        comicActions.forEach { (action, icon) ->
+        actions.forEach { (action, icon) ->
             val label = stringResource(
                 if (action == ComicSheet.SETTINGS) R.string.reading_settings else action.title,
             )
@@ -624,6 +689,111 @@ private fun ComicReaderActions(ink: Color, onClick: (ComicSheet) -> Unit) {
 }
 
 @Composable
+private fun ComicChaptersSheet(
+    chapters: List<ComicChapter>,
+    currentPage: Int,
+    bookmarks: List<Int>,
+    onSelect: (Int) -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val currentChapterIndex = remember(chapters, currentPage) {
+        chapters.indexOfFirst { currentPage in it.startPage..it.endPage }.coerceAtLeast(0)
+    }
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = currentChapterIndex)
+    Column(Modifier.fillMaxWidth().fillMaxHeight(0.72f)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                stringResource(R.string.manga_chapters),
+                style = MaterialTheme.typography.titleLarge,
+                color = scheme.onBackground,
+            )
+            Text(
+                stringResource(R.string.manga_chapter_count, chapters.size),
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant,
+            )
+        }
+        HorizontalDivider(color = scheme.outlineVariant)
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentPadding = PaddingValues(bottom = 24.dp),
+        ) {
+            itemsIndexed(chapters, key = { index, chapter -> "$index:${chapter.startPage}" }) { index, chapter ->
+                val isCurrent = index == currentChapterIndex
+                val isCompleted = currentPage > chapter.endPage
+                val hasBookmark = bookmarks.any { it in chapter.startPage..chapter.endPage }
+                val rangeText = if (chapter.pageCount == 1) {
+                    stringResource(R.string.comic_chapter_single_page, chapter.startPage + 1)
+                } else {
+                    stringResource(
+                        R.string.comic_chapter_range,
+                        chapter.startPage + 1,
+                        chapter.endPage + 1,
+                        chapter.pageCount,
+                    )
+                }
+                val statusText = when {
+                    isCurrent -> {
+                        val localPage = (currentPage - chapter.startPage + 1).coerceIn(1, chapter.pageCount)
+                        val percent = ((localPage * 100f) / chapter.pageCount).roundToInt().coerceIn(0, 100)
+                        stringResource(R.string.progress, percent)
+                    }
+                    isCompleted -> stringResource(R.string.manga_status_read)
+                    else -> null
+                }
+                Row(
+                    Modifier.fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .clickable(role = Role.Button) { onSelect(chapter.startPage) }
+                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            chapter.title,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (isCurrent) scheme.primary else scheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            rangeText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
+                    if (hasBookmark) {
+                        Icon(
+                            painterResource(R.drawable.ic_reader_bookmark),
+                            contentDescription = stringResource(R.string.bookmark),
+                            tint = scheme.tertiary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    if (statusText != null) {
+                        Text(
+                            statusText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isCurrent) scheme.primary else scheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                    color = scheme.outlineVariant.copy(alpha = 0.5f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ComicPagesSheet(
     comic: Comic,
     model: ComicReaderModel,
@@ -632,93 +802,286 @@ private fun ComicPagesSheet(
     onSelect: (Int) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val gridState = rememberLazyGridState(initialFirstVisibleItemIndex = currentPage.coerceAtLeast(0))
-    val bookmarkSet = remember(bookmarks) { bookmarks.toSet() }
-    Column(Modifier.fillMaxWidth().fillMaxHeight(0.78f)) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                stringResource(R.string.comic_pages),
-                style = MaterialTheme.typography.titleLarge,
-                color = scheme.onBackground,
-            )
-            Text(
-                stringResource(R.string.comic_page_number, currentPage + 1, comic.pages),
-                style = MaterialTheme.typography.bodySmall,
-                color = scheme.onSurfaceVariant,
-            )
+    val chapters = comic.chapters
+    val initialScrollIndex = remember(chapters, currentPage) {
+        if (chapters.isEmpty()) currentPage.coerceAtLeast(0)
+        else {
+            val chapterIdx = chapters.indexOfFirst { currentPage in it.startPage..it.endPage }.coerceAtLeast(0)
+            (currentPage + chapterIdx + 1).coerceAtLeast(0)
         }
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 88.dp),
-            state = gridState,
-            modifier = Modifier.fillMaxWidth().weight(1f),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            items(count = comic.pages, key = { it }) { index ->
-                val isCurrent = index == currentPage
-                val isBookmarked = index in bookmarkSet
-                val description = stringResource(R.string.comic_page_number, index + 1, comic.pages)
-                val thumb by produceState<Bitmap?>(initialValue = null, key1 = comic.book.id, key2 = index) {
-                    value = model.thumbnail(comic, index)
-                }
-                Column(
-                    Modifier.clip(MaterialTheme.shapes.small)
-                        .clickable(role = Role.Button) { onSelect(index) }
-                        .semantics {
-                            contentDescription = description
-                            selected = isCurrent
-                        }
-                        .padding(2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Box(
-                        Modifier.fillMaxWidth()
-                            .aspectRatio(2f / 3f)
-                            .clip(MaterialTheme.shapes.extraSmall)
-                            .background(scheme.surfaceVariant)
-                            .border(
-                                width = if (isCurrent) 2.dp else 1.dp,
-                                color = if (isCurrent) scheme.primary else scheme.outlineVariant,
-                                shape = MaterialTheme.shapes.extraSmall,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        val image = thumb
-                        if (image != null) {
-                            Image(
-                                bitmap = remember(image) { image.asImageBitmap() },
-                                contentDescription = null,
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Fit,
+    }
+    val gridState = rememberLazyGridState(initialFirstVisibleItemIndex = initialScrollIndex)
+    val bookmarkSet = remember(bookmarks) { bookmarks.toSet() }
+    var previewPage by remember { mutableStateOf<Int?>(null) }
+    var lastPreviewPage by remember { mutableStateOf<Int?>(null) }
+    var previewThumb by remember { mutableStateOf<Bitmap?>(null) }
+    val previewActive = previewPage != null
+    val previewAlpha by animateFloatAsState(
+        targetValue = if (previewActive) 1f else 0f,
+        animationSpec = tween(140, easing = FastOutSlowInEasing),
+        label = "comic page preview alpha",
+    )
+    val previewScale by animateFloatAsState(
+        targetValue = if (previewActive) 1f else 0.86f,
+        animationSpec = tween(140, easing = FastOutSlowInEasing),
+        label = "comic page preview scale",
+    )
+    val displayedPage = previewPage ?: lastPreviewPage
+    var previewFull by remember { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(comic.book.id, previewPage) {
+        val target = previewPage ?: return@LaunchedEffect
+        previewFull = model.bitmap(comic, target, target = 1024)
+    }
+    LaunchedEffect(previewActive, previewAlpha <= 0.01f) {
+        if (!previewActive && previewAlpha <= 0.01f) previewFull = null
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            previewPage = null
+            previewFull = null
+        }
+    }
+
+    Box(Modifier.fillMaxWidth().fillMaxHeight(0.78f)) {
+        Column(Modifier.fillMaxSize()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    stringResource(R.string.comic_pages),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = scheme.onBackground,
+                )
+                Text(
+                    stringResource(R.string.comic_page_number, currentPage + 1, comic.pages),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 88.dp),
+                state = gridState,
+                userScrollEnabled = !previewActive,
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                if (chapters.isEmpty()) {
+                    items(count = comic.pages, key = { it }) { index ->
+                        ComicPageThumbnailCell(
+                            comic = comic,
+                            model = model,
+                            index = index,
+                            isCurrent = index == currentPage,
+                            isBookmarked = index in bookmarkSet,
+                            onSelect = { if (!previewActive) onSelect(it) },
+                            onPreviewStart = { page, thumb ->
+                                if (lastPreviewPage != page) previewFull = null
+                                previewThumb = thumb
+                                lastPreviewPage = page
+                                previewPage = page
+                            },
+                            onPreviewEnd = { previewPage = null },
+                        )
+                    }
+                } else {
+                    chapters.forEachIndexed { chIndex, chapter ->
+                        item(
+                            key = "ch-$chIndex-${chapter.startPage}",
+                            span = { GridItemSpan(maxLineSpan) },
+                        ) {
+                            Text(
+                                chapter.title,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (currentPage in chapter.startPage..chapter.endPage) scheme.primary else scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = if (chIndex == 0) 0.dp else 8.dp, bottom = 2.dp),
                             )
                         }
-                        if (isBookmarked) {
-                            Icon(
-                                painterResource(R.drawable.ic_reader_bookmark),
-                                contentDescription = stringResource(R.string.bookmark),
-                                tint = scheme.tertiary,
-                                modifier = Modifier.align(Alignment.TopEnd)
-                                    .padding(4.dp)
-                                    .background(scheme.background.copy(alpha = 0.85f), CircleShape)
-                                    .padding(2.dp)
-                                    .size(16.dp),
+                        items(count = chapter.pageCount, key = { offset -> chapter.startPage + offset }) { offset ->
+                            val index = chapter.startPage + offset
+                            ComicPageThumbnailCell(
+                                comic = comic,
+                                model = model,
+                                index = index,
+                                isCurrent = index == currentPage,
+                                isBookmarked = index in bookmarkSet,
+                                onSelect = { if (!previewActive) onSelect(it) },
+                                onPreviewStart = { page, thumb ->
+                                    if (lastPreviewPage != page) previewFull = null
+                                    previewThumb = thumb
+                                    lastPreviewPage = page
+                                    previewPage = page
+                                },
+                                onPreviewEnd = { previewPage = null },
                             )
                         }
                     }
-                    Text(
-                        (index + 1).toString(),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (isCurrent) scheme.primary else scheme.onSurfaceVariant,
-                    )
                 }
             }
         }
+
+        if (previewAlpha > 0.01f && displayedPage != null) {
+            val previewBitmap = previewFull ?: previewThumb
+            val previewChapter = comic.chapterFor(displayedPage)
+            Box(
+                Modifier.fillMaxSize()
+                    .graphicsLayer { alpha = previewAlpha }
+                    .background(scheme.background.copy(alpha = 0.92f))
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    Modifier.fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = previewScale
+                            scaleY = previewScale
+                        },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
+                ) {
+                    BoxWithConstraints(
+                        Modifier.fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (previewBitmap != null) {
+                            val ratio = previewBitmap.width.coerceAtLeast(1).toFloat() /
+                                previewBitmap.height.coerceAtLeast(1).toFloat()
+                            val containerRatio = if (maxHeight > 0.dp) maxWidth / maxHeight else ratio
+                            val imageSizeModifier = if (ratio > containerRatio) {
+                                Modifier.fillMaxWidth().aspectRatio(ratio)
+                            } else {
+                                Modifier.fillMaxHeight().aspectRatio(ratio)
+                            }
+                            Image(
+                                bitmap = remember(previewBitmap) { previewBitmap.asImageBitmap() },
+                                contentDescription = stringResource(R.string.comic_page_number, displayedPage + 1, comic.pages),
+                                modifier = imageSizeModifier
+                                    .clip(MaterialTheme.shapes.small)
+                                    .border(1.dp, scheme.outlineVariant, MaterialTheme.shapes.small),
+                                contentScale = ContentScale.Fit,
+                            )
+                        }
+                    }
+                    Column(
+                        Modifier.background(scheme.surfaceContainerHigh.copy(alpha = 0.95f), CircleShape)
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            stringResource(R.string.comic_page_number, displayedPage + 1, comic.pages),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = scheme.onSurface,
+                        )
+                        if (previewChapter != null) {
+                            Text(
+                                previewChapter.title,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ComicPageThumbnailCell(
+    comic: Comic,
+    model: ComicReaderModel,
+    index: Int,
+    isCurrent: Boolean,
+    isBookmarked: Boolean,
+    onSelect: (Int) -> Unit,
+    onPreviewStart: (Int, Bitmap?) -> Unit,
+    onPreviewEnd: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val haptics = LocalHapticFeedback.current
+    val description = stringResource(R.string.comic_page_number, index + 1, comic.pages)
+    val thumb by produceState<Bitmap?>(initialValue = null, key1 = comic.book.id, key2 = index) {
+        value = model.thumbnail(comic, index)
+    }
+    val latestThumb by rememberUpdatedState(thumb)
+    val latestPreviewStart by rememberUpdatedState(onPreviewStart)
+    val latestPreviewEnd by rememberUpdatedState(onPreviewEnd)
+    Column(
+        Modifier.clip(MaterialTheme.shapes.small)
+            .pointerInput(index) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val longPress = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    longPress.consume()
+                    latestPreviewStart(index, latestThumb)
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            event.changes.forEach { it.consume() }
+                            if (event.changes.none { it.pressed }) break
+                        }
+                    } finally {
+                        latestPreviewEnd()
+                    }
+                }
+            }
+            .clickable(role = Role.Button) { onSelect(index) }
+            .semantics {
+                contentDescription = description
+                selected = isCurrent
+            }
+            .padding(2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            Modifier.fillMaxWidth()
+                .aspectRatio(2f / 3f)
+                .clip(MaterialTheme.shapes.extraSmall)
+                .background(scheme.surfaceVariant)
+                .border(
+                    width = if (isCurrent) 2.dp else 1.dp,
+                    color = if (isCurrent) scheme.primary else scheme.outlineVariant,
+                    shape = MaterialTheme.shapes.extraSmall,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            val image = thumb
+            if (image != null) {
+                Image(
+                    bitmap = remember(image) { image.asImageBitmap() },
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Fit,
+                )
+            }
+            if (isBookmarked) {
+                Icon(
+                    painterResource(R.drawable.ic_reader_bookmark),
+                    contentDescription = stringResource(R.string.bookmark),
+                    tint = scheme.tertiary,
+                    modifier = Modifier.align(Alignment.TopEnd)
+                        .padding(4.dp)
+                        .background(scheme.background.copy(alpha = 0.85f), CircleShape)
+                        .padding(2.dp)
+                        .size(16.dp),
+                )
+            }
+        }
+        Text(
+            (index + 1).toString(),
+            style = MaterialTheme.typography.labelMedium,
+            color = if (isCurrent) scheme.primary else scheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -967,12 +1330,11 @@ private fun ZoomableComicPage(
                         activeScale = nextScale
                         activeOffset = nextOffset
                         val limit = geometry.maxOffset(nextScale)
-                        val snapScale = nextScale
                         val snapX = nextOffset.x
                         val snapY = nextOffset.y
                         panX.updateBounds(-limit.x, limit.x)
                         panY.updateBounds(-limit.y, limit.y)
-                        scope.launch { scaleAnim.snapTo(snapScale) }
+                        scope.launch { scaleAnim.snapTo(nextScale) }
                         scope.launch { panX.snapTo(snapX) }
                         scope.launch { panY.snapTo(snapY) }
                         event.changes.forEach { if (it.positionChanged()) it.consume() }
@@ -1057,9 +1419,11 @@ private fun ZoomableComicPage(
             contentDescription = label
             stateDescription = zoomDescription
             onClick(label = toggleLabel) { toggleControls(); true }
-            customActions = listOf(CustomAccessibilityAction(zoomAction) {
-                geometry?.let { toggleZoom(it.center) } ?: false
-            })
+            customActions = listOf(
+                CustomAccessibilityAction(zoomAction) {
+                    geometry?.let { toggleZoom(it.center) } ?: false
+                },
+            )
         }
         .pointerInput(Unit) {
             detectTapGestures(onTap = { handleTap(it) }, onDoubleTap = { toggleZoom(it) })
@@ -1106,10 +1470,12 @@ private fun comicSliderColors(ink: Color) = SliderDefaults.colors(
 private fun ComicSettingsSheet(
     themeSettings: AppThemeSettings,
     comicSettings: ComicSettings,
+    rtl: Boolean,
     activeSlider: ActiveComicSlider?,
     onActiveSliderChange: (ActiveComicSlider, Boolean) -> Unit,
     onThemeChange: (AppThemeSettings) -> Unit,
     onComicSettingsChange: (ComicSettings) -> Unit,
+    onRtlChange: (Boolean) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val styles = MaterialTheme.typography
@@ -1258,8 +1624,8 @@ private fun ComicSettingsSheet(
         Box(dimInactiveModifier) {
             ComicSegmentedRow(
                 options = listOf(false to R.string.comic_direction_ltr, true to R.string.comic_direction_rtl),
-                selected = comicSettings.rtl,
-                onSelect = { onComicSettingsChange(comicSettings.copy(rtl = it)) },
+                selected = rtl,
+                onSelect = onRtlChange,
             )
         }
         Text(

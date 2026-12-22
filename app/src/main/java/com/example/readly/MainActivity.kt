@@ -27,7 +27,12 @@ import com.example.readly.data.library.Fb2ImportException
 import com.example.readly.data.library.LibraryEntry
 import com.example.readly.data.library.LibrarySection
 import com.example.readly.data.library.section
+import com.example.readly.data.manga.DuplicateMangaException
+import com.example.readly.data.manga.MangaImportException
+import com.example.readly.data.manga.MangaImportFailure
+import com.example.readly.data.manga.MangaRepository
 import com.example.readly.feature.library.LibraryScreen
+import com.example.readly.feature.manga.MangaReaderActivity
 import com.example.readly.feature.reader.ComicReaderActivity
 import com.example.readly.feature.profile.ProfileActivity
 import com.example.readly.feature.reader.ReaderActivity
@@ -52,13 +57,18 @@ class MainActivity : ComponentActivity() {
             val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
                 if (it != null) model.import(it)
             }
+            val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) {
+                if (it != null) model.importFolder(it)
+            }
             ReadlyTheme {
                 LibraryScreen(
                     model = model,
                     onProfile = { startActivity(Intent(this, ProfileActivity::class.java)) },
                     open = ::openBook,
+                    openManga = ::openManga,
                     // Providers do not consistently assign the same MIME type to .cbr files.
                     choose = { picker.launch(arrayOf("*/*")) },
+                    chooseFolder = { folderPicker.launch(null) },
                 )
             }
         }
@@ -93,6 +103,14 @@ class MainActivity : ComponentActivity() {
         startActivity(Intent(this, reader).putExtra(ReaderActivity.BOOK_ID, book.id))
     }
 
+    private fun openManga(seriesId: String, chapterId: String) {
+        startActivity(
+            Intent(this, MangaReaderActivity::class.java)
+                .putExtra(MangaReaderActivity.SERIES_ID, seriesId)
+                .putExtra(MangaReaderActivity.CHAPTER_ID, chapterId),
+        )
+    }
+
     override fun onResume() {
         super.onResume()
         model.refresh()
@@ -102,7 +120,10 @@ class MainActivity : ComponentActivity() {
 
 class LibraryViewModel(app: android.app.Application) : AndroidViewModel(app) {
     val repository = BookRepository(app)
+    internal val mangaRepository = MangaRepository(app)
     internal var entries by mutableStateOf(repository.catalog())
+        private set
+    internal var mangaSeries by mutableStateOf(mangaRepository.seriesList())
         private set
     internal var section by mutableStateOf(
         if (entries.isNotEmpty() && entries.all { it.book.format.section == LibrarySection.COMICS }) LibrarySection.COMICS else LibrarySection.BOOKS,
@@ -112,6 +133,8 @@ class LibraryViewModel(app: android.app.Application) : AndroidViewModel(app) {
     var busy by mutableStateOf(false)
         private set
     var importing by mutableStateOf(false)
+        private set
+    var importingFolder by mutableStateOf(false)
         private set
     private val notices = Channel<LibraryNotice>(Channel.BUFFERED)
     internal val events = notices.receiveAsFlow()
@@ -123,9 +146,20 @@ class LibraryViewModel(app: android.app.Application) : AndroidViewModel(app) {
 
     fun refresh() {
         entries = repository.catalog()
-        if (entries.none { it.book.format.section == LibrarySection.COMICS }) section = LibrarySection.BOOKS
+        mangaSeries = mangaRepository.seriesList()
+        if (section == LibrarySection.COMICS && entries.none { it.book.format.section == LibrarySection.COMICS }) {
+            section = LibrarySection.BOOKS
+        }
+        if (section == LibrarySection.MANGA && mangaSeries.isEmpty()) {
+            section = LibrarySection.BOOKS
+        }
     }
-    fun cleanDeletedBooks() { viewModelScope.launch { repository.retryDeletedCleanup() } }
+    fun cleanDeletedBooks() {
+        viewModelScope.launch {
+            repository.retryDeletedCleanup()
+            mangaRepository.cleanupTempDirs()
+        }
+    }
 
     internal fun setFavorite(entry: LibraryEntry) {
         repository.setFavorite(entry.book.id, !entry.favorite)
@@ -203,6 +237,62 @@ class LibraryViewModel(app: android.app.Application) : AndroidViewModel(app) {
         return book
     }
 
+    internal fun importFolder(treeUri: Uri) {
+        if (busy) return
+        busy = true
+        importingFolder = true
+        val untitled = getApplication<android.app.Application>().getString(R.string.manga_untitled)
+        viewModelScope.launch {
+            try {
+                mangaRepository.importFolder(treeUri, untitled)
+                refresh()
+                section = LibrarySection.MANGA
+                importRevision++
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (duplicate: DuplicateMangaException) {
+                notices.trySend(LibraryNotice(R.string.manga_import_duplicate, duplicate.existing.title))
+            } catch (error: MangaImportException) {
+                val message = when (error.reason) {
+                    MangaImportFailure.EMPTY -> R.string.manga_import_empty
+                    MangaImportFailure.CORRUPTED_FILE -> R.string.manga_import_corrupted
+                    MangaImportFailure.TOO_LARGE -> R.string.manga_import_too_large
+                    MangaImportFailure.IO_ERROR -> R.string.manga_import_error
+                }
+                notices.trySend(LibraryNotice(message, retry = true, retryFolder = true))
+            } catch (_: Exception) {
+                notices.trySend(LibraryNotice(R.string.manga_import_error, retry = true, retryFolder = true))
+            } finally {
+                importingFolder = false
+                busy = false
+            }
+        }
+    }
+
+    internal fun setMangaChapterCompleted(seriesId: String, chapterId: String, completed: Boolean) {
+        mangaRepository.setChapterCompleted(seriesId, chapterId, completed)
+        refresh()
+    }
+
+    internal fun deleteManga(seriesId: String) {
+        if (busy) return
+        busy = true
+        viewModelScope.launch {
+            val message = try {
+                if (mangaRepository.deleteSeries(seriesId)) R.string.manga_deleted
+                else R.string.manga_delete_error
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                R.string.manga_delete_error
+            } finally {
+                refresh()
+                busy = false
+            }
+            notices.trySend(LibraryNotice(message))
+        }
+    }
+
     fun delete(id: String) {
         if (busy) return
         busy = true
@@ -228,4 +318,9 @@ class LibraryViewModel(app: android.app.Application) : AndroidViewModel(app) {
     }
 }
 
-internal data class LibraryNotice(val message: Int, val argument: String? = null, val retry: Boolean = false)
+internal data class LibraryNotice(
+    val message: Int,
+    val argument: String? = null,
+    val retry: Boolean = false,
+    val retryFolder: Boolean = false,
+)

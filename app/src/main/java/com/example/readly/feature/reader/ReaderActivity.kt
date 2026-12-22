@@ -1,6 +1,5 @@
 package com.example.readly.feature.reader
 
-import android.content.Intent
 import android.os.Bundle
 import android.view.ActionMode
 import android.view.KeyEvent as AndroidKeyEvent
@@ -789,7 +788,7 @@ class ReaderActivity : FragmentActivity() {
                             chat?.let { session ->
                                 BookChatSheet(session.ui, palette, session::question,
                                     session::togglePreview, session::send, session::cancel,
-                                    onProfile = { chatProfile.launch(Intent(this@ReaderActivity, ProfileActivity::class.java)) },
+                                    onProfile = { chatProfile.launch(ProfileActivity.aiSettingsIntent(this@ReaderActivity)) },
                                     session = session)
                             }
                         } else if (panel == ReaderSheet.INFO) {

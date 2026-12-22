@@ -2,8 +2,10 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="readly.xml" />
+        <exclude domain="sharedpref" path="readly_manga.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="readly.xml" />
+        <exclude domain="sharedpref" path="readly_manga.xml" />
     </device-transfer>
 </data-extraction-rules>
