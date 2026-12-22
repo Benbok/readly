@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Открытая книга: бумага #FAF6EC -->
+    <path
+        android:fillColor="#FAF6EC"
+        android:pathData="M53.0,44.0 Q53.0,42.4 51.7,41.2 C46.8,37.6 40.4,36.0 32.8,36.6 C31.3,36.7 30.2,37.8 30.2,39.2 L30.2,64.4 C30.2,65.9 31.4,66.9 32.8,66.7 C40.4,66.1 46.8,67.8 51.7,71.6 Q53.0,72.6 53.0,71.1 Z" />
+    <path
+        android:fillColor="#FAF6EC"
+        android:pathData="M55.0,44.0 Q55.0,42.4 56.3,41.2 C61.2,37.6 67.6,36.0 75.2,36.6 C76.7,36.7 77.8,37.8 77.8,39.2 L77.8,64.4 C77.8,65.9 76.6,66.9 75.2,66.7 C67.6,66.1 61.2,67.8 56.3,71.6 Q55.0,72.6 55.0,71.1 Z" />
+    <!-- Закладка: медь #F2B48A, верх заподлицо с краем правой страницы -->
+    <path
+        android:fillColor="#F2B48A"
+        android:strokeColor="#F2B48A"
+        android:strokeWidth="1.4"
+        android:strokeLineJoin="round"
+        android:pathData="M62.8,37.6 L68.8,36.2 L68.8,55.6 L65.8,51.4 L62.8,55.6 Z" />
+</vector>

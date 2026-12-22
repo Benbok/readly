@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Инфотека Readly — офлайн-эксперимент</title>
+<style>
+:root{--paper:#F6F1E7;--raised:#FCF9F2;--ink:#211D17;--muted:#5E564B;--line:#D8CFC0;--green:#2F5D4B;--error:#B3261E}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 Roboto,'Segoe UI',sans-serif}main{max-width:74rem;margin:auto;padding:clamp(16px,4vw,48px)}
+h1,h2{font-family:Georgia,serif;font-weight:normal;line-height:1.13;margin:0 0 .7rem}h1{font-size:clamp(2rem,5vw,3.4rem)} h2{font-size:1.65rem}h3{margin:.25rem 0;font-size:1rem}p,ul{margin:.35rem 0 .75rem}ul{padding-left:1.25rem}p{max-width:72ch}
+header{padding-bottom:1rem;border-bottom:1px solid var(--line)}nav{display:flex;gap:1.25rem;flex-wrap:wrap;margin:.8rem 0}a{color:var(--green);text-underline-offset:.2em}section{margin:2rem 0}button,input,select{font:inherit;min-height:44px;padding:.4em .65em;background:var(--raised);color:var(--ink);border:1px solid #8A8174;border-radius:4px;max-width:100%}label{display:grid;gap:.25rem} .controls{display:flex;flex-wrap:wrap;gap:1rem;margin-bottom:1rem} .muted,small{color:var(--muted)}.error{color:var(--error)}
+.columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1.25rem}.columns>div{min-width:0}.pane{border-bottom:1px solid var(--line);padding:.75rem;background:var(--raised)}
+summary{cursor:pointer;padding:.65rem 0;line-height:1.5;color:var(--green)}details{border-top:1px solid var(--line)}details[open]{padding-bottom:.7rem}.fact{margin:0 0 .45rem}.entity{padding:.75rem 0;border-top:1px solid var(--line)}dt{font-weight:600}dd{margin:0 0 .55rem} :focus-visible{outline:2px solid var(--green);outline-offset:3px} ::selection{background:#CCE8DA;color:#0B241A}
+@media(max-width:42rem){.columns{grid-template-columns:1fr;gap:.6rem}nav{gap:.4rem 1rem}} pre{white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+<main>
+<header><h1>Инфотека Readly</h1><p id="intro"></p><p id="gate" class="error" hidden></p><p class="muted">Офлайн. Ответы написаны вручную для прогона стенда. К DeepSeek: 0 запросов; токены и задержка модели не измерялись.</p></header>
+<nav aria-label="Разделы отчёта"><a href="#library">Инфотека</a><a href="#comparison">Сценарии A/B</a><a href="#checks">Проверки</a><a href="#story">Рассказ</a></nav>
+<section id="library"><h2>Инфотека и архив ответов</h2><p class="muted">Позиции после полного прогона. При возврате будущие сведения скрываются; журнал проверяющего ниже содержит спойлеры.</p>
+<div class="controls"><label>Позиция чтения<select id="position"></select></label><label>Поиск по видимым карточкам<input id="search" type="search" placeholder="Имя или сведение"></label></div>
+<div class="columns"><div><h3>Карточки</h3><div id="cards" aria-live="polite"></div></div><div><h3>Архив A</h3><div id="archive"></div></div></div></section>
+<section id="comparison"><h2>Сценарии A/B</h2><p class="muted">Варианты получают один и тот же контекст. Здесь сравнивается обработка контракта, не качество генерации.</p><div id="cases"></div></section>
+<section id="checks"><h2>Контрольные проверки</h2><ul id="checksList"></ul></section>
+<section id="story"><h2>Экспериментальный рассказ</h2><details><summary>Открыть все главы (со спойлерами)</summary><div id="chapters"></div></details></section>
+<noscript>Для просмотра снимков и переключения позиции включите JavaScript. Подключение к интернету не требуется.</noscript>
+</main>
+<script id="report" type="application/json">%%DATA%%</script>
+<script>
+'use strict';
+const data=JSON.parse(document.querySelector('#report').textContent);
+const get=id=>document.getElementById(id);
+const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n};
+const fragment=(...nodes)=>{const f=document.createDocumentFragment();f.append(...nodes);return f};
+const panels=(title,node)=>{const d=el('div',null,'pane');d.append(el('h3',title),node);return d};
+const disclosure=(title,node)=>{const d=el('details');d.append(el('summary',title),node);return d};
+const columns=(...nodes)=>{const d=el('div',null,'columns');d.append(...nodes);return d};
+const sections={profile:'Кто это', events:'События', aliases:'Другое имя', relations:'Отношения'};
+const action={create:'создать карточку',append:'дополнить',duplicate:'не повторять сведение',none:'без записи'};
+const showCards=cards=>cards.length?fragment(...cards.map(c=>{
+  const area=el('div',null,'entity');area.append(el('h3',c.name),el('small',c.kind==='person'?'Персонаж':'Место'));
+  area.append(...c.facts.map(f=>el('p',`${sections[f.section]}${f.status==='suspicion'?' · подозрение':''}: ${f.text}`,'fact')));return area;
+})):el('p','Нет видимых карточек.','muted');
+const normalize=s=>s.normalize('NFC').toLowerCase().trim().replace(/\s+/g,' ');
+function showLibrary(){
+ const view=data.views[Number(get('position').value)], q=normalize(get('search').value);
+ const matches=c=>normalize([c.name,...c.facts.flatMap(f=>Object.values(f))].join(' ')).includes(q);
+ get('cards').replaceChildren(showCards(view.cards.filter(matches)));
+ get('archive').replaceChildren(...(view.archive.length?view.archive.map(a=>disclosure(`${a.id} · ${a.question}`,el('p',a.answer))):[el('p','Нет видимых ответов.','muted')]));
+}
+get('intro').textContent=`${data.title} · ${data.cases.length} сценариев · ${data.checks.filter(c=>c.ok).length}/${data.checks.length} контрольных проверок`;
+if(data.checks.some(c=>!c.ok)){get('gate').hidden=false;get('gate').textContent='Живой пилот заблокирован: см. ошибки контрольных проверок.';}
+data.views.forEach((v,i)=>{const o=el('option',v.label);o.value=i;get('position').append(o)});
+get('position').addEventListener('change',showLibrary);get('search').addEventListener('input',showLibrary);showLibrary();
+for(const c of data.cases){
+ const sources=el('ul');sources.append(...c.citations.map(q=>el('li',`Глава ${q.chapter}: «${q.quote}»`)));
+ const context=el('p',`Фрагментов: ${c.fragments}; UTF-8 (тело запроса, экспорт): A ${c.bytesA} Б, B ${c.bytesB} Б. Сетевых попыток: 0.`,'muted');
+ const errors=[...c.contextErrors,...c.errors];
+ const review=fragment(el('p',`Выделение: «${c.selection}»`),columns(panels('A · текущий ответ',el('p',c.a)),panels('B · ответ с карточкой',el('p',c.b))),el('p',`Эталон: ${c.expected}`),el('p',`Действие: ${action[c.action]||c.action}. Ожидалось: ${action[c.expectedAction]}.`), errors.length?el('p',errors.join(' · '),'error'):el('p','Ошибок обработки не обнаружено.','muted'),context);
+ if(c.card)review.append(el('p',`Дополнение: ${c.card.name} — ${c.card.text}`));
+ review.append(sources,columns(panels('До вопроса',showCards(c.before)),panels('После вопроса',showCards(c.after))));
+ get('cases').append(disclosure(`${c.id} · Глава ${c.chapter} · ${c.question}`,review));
+}
+get('checksList').append(...data.checks.map(c=>el('li',`${c.ok?'Пройдено':'Ошибка'} — ${c.name}`,c.ok?null:'error')));
+get('chapters').append(...data.chapters.map((text,i)=>fragment(el('h3',`Глава ${i+1}`),el('p',text))));
+</script>
+</html>

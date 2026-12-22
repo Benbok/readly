@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>Инфотека станции «Линза»</title>
+<style>
+:root{color-scheme:light;--paper:#F6F1E7;--surface:#FCF9F2;--ink:#211D17;--muted:#5E564B;--green:#2F5D4B;--line:#D8CFC0}*{box-sizing:border-box}body{background:var(--paper);color:var(--ink);font:16px/1.6 Roboto,'Segoe UI',sans-serif;margin:0}main{max-width:70rem;margin:auto;padding:clamp(16px,5vw,52px)}header{border-bottom:1px solid var(--line);padding-bottom:16px}h1,h2,h3{font-family:Georgia,serif;line-height:1.2}h1{font-size:clamp(2rem,5vw,3.25rem);margin:0}.muted,small{color:var(--muted)}p{max-width:70ch;margin:.45em 0 .9em}section{margin-block:1.5rem}.controls{display:flex;flex-wrap:wrap;gap:1rem;margin-top:1rem}label{display:grid;gap:.2rem}select,input,button{font:inherit;min-height:44px;max-width:100%;padding:.45em .7em;border:1px solid #8A8174;border-radius:4px;background:var(--surface);color:var(--ink)}button,summary{cursor:pointer;color:var(--green)}:focus-visible{outline:2px solid var(--green);outline-offset:3px}.card{background:var(--surface);padding:1rem 1.2rem;margin-block:.75rem;border:1px solid var(--line)}.card h3{margin:0 0 .3em}.fact{margin:.65rem 0}.group-title{margin-top:1.25rem}summary{padding:.6rem 0}details{border-top:1px solid var(--line)}[hidden]{display:none!important}
+</style><main>
+<header><h1 id="title">Инфотека</h1><p id="status" class="muted"></p><p>Сведения привязаны к позиции в книге. Запись о событии не обещает, что оно описывает текущее состояние героя.</p></header>
+<div class="controls"><label>Позиция в книге<select id="position"></select></label><label>Поиск по карточкам<input id="query" type="search" placeholder="Имя, псевдоним или факт"></label></div>
+<section><h2>Персонажи и места</h2><div id="cards" aria-live="polite"></div></section>
+<section><h2>Мои сохранённые ответы</h2><p class="muted">Ответы добавляются вручную и не смешиваются с фактами карточки. В этом прототипе выбор действует до закрытия или перезагрузки страницы.</p><div id="manual"></div></section>
+<section><details id="review"><summary>Проверка сценариев на этой позиции</summary><div id="audit"></div></details></section>
+</main><script id="data" type="application/json">%%DATA%%</script>
+<script>
+'use strict';
+const report=JSON.parse(document.getElementById('data').textContent), saved=new Set();
+const byId=id=>document.getElementById(id);
+const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n;};
+const pos=byId('position'), query=byId('query');
+const labels={profile:'Кто это',events:'Событие',aliases:'Псевдоним',relations:'Связь'};
+const outcomes={pending:'ответ не получен',none:'без записи',create:'создание',append:'дополнение',duplicate:'дубликат',protocol_error:'ошибка ответа',card_error:'ошибка карточки'};
+byId('title').textContent=report.title;
+byId('status').textContent=`Вариант E · ${report.attempts} попыток · ${report.replies} живых ответов из ${report.cases.length} сценариев`;
+for(const v of report.views){const option=el('option',`Конец главы ${v.chapter}`);option.value=v.chapter;pos.append(option);}
+pos.value=String(report.views.length);
+const norm=s=>s.normalize('NFC').trim().toLocaleLowerCase('ru');
+function render(){
+ const v=report.views[Number(pos.value)-1], q=norm(query.value), cards=byId('cards'), manual=byId('manual'), audit=byId('audit');
+ cards.replaceChildren();manual.replaceChildren();audit.replaceChildren();
+ const found=v.cards.filter(c=>norm([c.name,...c.facts.flatMap(f=>[f.text,f.alias||'',f.related||''])].join(' ')).includes(q));
+ for(const [kind,title] of [['person','Персонажи'],['place','Локации']]){
+  const group=found.filter(c=>c.kind===kind);if(!group.length)continue;
+  cards.append(el('h3',title,'group-title'));
+  for(const c of group){const item=el('article',null,'card');item.append(el('h3',c.name));
+   for(const f of c.facts){const label=f.status==='suspicion'?'Подозрение':labels[f.section];item.append(el('p',`${label}: ${f.alias ? f.alias+' — ' : ''}${f.text}`,'fact'));}cards.append(item);}
+ }
+ if(!found.length)cards.append(el('p',report.replies ? 'Нет карточек, видимых на этой позиции и подходящих под поиск.' : 'Живой журнал ещё не получен. Эталонные сведения в карточки не подставляются.','muted'));
+ const seen=v.available.filter(x=>saved.has(x.id));
+ if(!seen.length)manual.append(el('p','На этой позиции нет сохранённых ответов.','muted'));
+ for(const x of seen){const item=el('article',null,'card');item.append(el('h3',x.title),el('small',`Глава ${x.chapter} · ${x.question}`),el('p',x.answer));manual.append(item);}
+ for(const item of v.audit){const details=el('details');details.append(el('summary',`${item.id} · ${item.question}`),el('p',`Эталон: ${item.expected}`),el('p',`Ожидалось: ${outcomes[item.action]}. Результат: ${outcomes[item.outcome]}.`));
+  if(item.answer)details.append(el('p',item.answer));if(item.insufficient)details.append(el('p','Недостаточно сведений.'));if(item.card)details.append(el('p',`Кандидат: ${item.card.name} — ${item.card.text}`));if(item.error||item.cardError)details.append(el('p',item.error||item.cardError));
+  if(v.available.some(x=>x.id===item.id)){const button=el('button',saved.has(item.id)?'Убрать сохранённый ответ':'Добавить в инфотеку');button.type='button';button.addEventListener('click',()=>{if(saved.has(item.id))saved.delete(item.id);else saved.add(item.id);render();const next=byId('save-'+item.id);if(next){next.parentElement.open=true;next.focus();}});button.id='save-'+item.id;details.append(button);}audit.append(details);
+ }
+}
+pos.addEventListener('change',render);query.addEventListener('input',render);render();
+</script></html>
