@@ -76,7 +76,8 @@ class ProfileActivity : ComponentActivity() {
         model = ViewModelProvider(this)[ProfileViewModel::class.java]
         val directAi = intent.getBooleanExtra(EXTRA_AI_SETTINGS, false)
         val version = packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0)).versionName
-        setContent { ReadlyTheme { ProfileScreen(model, version, directAi, ::finish) } }
+        val updates = ViewModelProvider(this)[UpdateModel::class.java]
+        setContent { ReadlyTheme { ProfileScreen(model, updates, version, directAi, ::finish) } }
     }
 
     override fun onResume() {
@@ -214,7 +215,7 @@ private enum class ProfilePage(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ProfileScreen(model: ProfileViewModel, version: String?, directAi: Boolean, onClose: () -> Unit) {
+private fun ProfileScreen(model: ProfileViewModel, updates: UpdateModel, version: String?, directAi: Boolean, onClose: () -> Unit) {
     val root = if (directAi) ProfilePage.AI else ProfilePage.MENU
     var page by rememberSaveable { mutableStateOf(root) }
     val onBack = { if (page == root) onClose() else page = root }
@@ -270,7 +271,10 @@ private fun ProfileScreen(model: ProfileViewModel, version: String?, directAi: B
                         }
                         ProfilePage.AI -> AiPage(model)
                         ProfilePage.PRIVACY -> PrivacySection()
-                        ProfilePage.ABOUT -> AboutPage(version)
+                        ProfilePage.ABOUT -> {
+                            AboutPage(version)
+                            if (version != null) UpdatePanel(updates, version)
+                        }
                     }
                 }
             }

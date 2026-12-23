@@ -20,6 +20,8 @@ import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.UUID
 import kotlin.coroutines.CoroutineContext
 
+internal class PdfBriefCapacityExceeded(message: String) : IOException(message)
+
 internal class PdfBriefStore(private val directory: File, private val exists: (String) -> Boolean) {
     constructor(context: Context, books: BookRepository) : this(context.noBackupFilesDir, { books.book(it)?.format == BookFormat.PDF })
 
@@ -56,8 +58,23 @@ internal class PdfBriefStore(private val directory: File, private val exists: (S
 
     suspend fun saveBrief(id: String, brief: SavedPdfBrief): PdfBriefState = locked {
         val before = readDocument(id)
-        val saved = listOf(brief) + before.saved.filterNot { it.template.id == brief.template.id }
-        if (saved.size > MAX_BRIEFS) throw IOException("PDF brief limit reached")
+        val previous = before.saved.firstOrNull { it.matchesVersion(brief.template, brief.role) }
+        val content = mergePdfBriefContent(previous?.content, brief.content)
+        if (content.sections.isEmpty()) throw IOException("Empty PDF brief")
+        if (content.sections.size > MAX_SAVED_SECTIONS || content.sections.sumOf { it.points.size } > MAX_SAVED_POINTS) {
+            throw PdfBriefCapacityExceeded("PDF brief content limit")
+        }
+        val next = if (previous == null) {
+            val recordId = if (before.saved.any { it.recordId == brief.recordId }) UUID.randomUUID().toString() else brief.recordId
+            brief.copy(content = content, recordId = recordId)
+        } else {
+            val merged = previous.copy(template = brief.template, content = content,
+                hasOmissions = previous.hasOmissions || brief.hasOmissions)
+            if (merged == previous) return@locked before
+            merged.copy(updatedAt = maxOf(previous.updatedAt, brief.updatedAt))
+        }
+        val saved = listOf(next) + before.saved.filterNot { it.recordId == next.recordId }
+        if (saved.size > MAX_BRIEFS) throw PdfBriefCapacityExceeded("PDF brief count limit")
         before.copy(saved = saved).also { writeDocument(id, it, this) }
     }
 
@@ -119,7 +136,7 @@ internal class PdfBriefStore(private val directory: File, private val exists: (S
 
     private fun write(file: File, data: JSONObject, scope: CoroutineContext) {
         val bytes = data.toString().encodeToByteArray()
-        if (bytes.size > MAX_FILE_BYTES) throw IOException("PDF brief storage too large")
+        if (bytes.size > MAX_FILE_BYTES) throw PdfBriefCapacityExceeded("PDF brief storage too large")
         val stage = File("${file.path}.new")
         try {
             stage.outputStream().use { it.write(bytes); it.fd.sync() }
@@ -133,20 +150,32 @@ internal class PdfBriefStore(private val directory: File, private val exists: (S
         .also { if (!it.valid()) throw IOException("Invalid PDF template") }
 
     private fun SavedPdfBrief.json() = JSONObject().put("template", template.json()).put("role", role).put("date", createdAt)
+        .put("recordId", recordId).put("hasOmissions", hasOmissions).put("updatedAt", updatedAt)
         .put("limitations", content.limitations).put("sections", encode(content.sections) { section ->
             JSONObject().put("title", section.title).put("points", encode(section.points) { point ->
                 JSONObject().put("text", point.text).put("pages", JSONArray(point.pages))
             })
         })
 
-    private fun JSONObject.savedBrief() = SavedPdfBrief(getJSONObject("template").template(), getString("role"), getLong("date"),
-        PdfBriefContent(decode(getJSONArray("sections"), PDF_BRIEF_SECTION_LIMIT) { section ->
-            PdfBriefSection(section.getString("title"), decode(section.getJSONArray("points"), PDF_BRIEF_POINTS_LIMIT) { point ->
+    private fun JSONObject.savedBrief(): SavedPdfBrief {
+        val template = getJSONObject("template").template()
+        val date = getLong("date")
+        var pointCount = 0
+        val sections = decode(getJSONArray("sections"), MAX_SAVED_SECTIONS) { section ->
+            val points = decode(section.getJSONArray("points"), MAX_SAVED_POINTS - pointCount) { point ->
                 val pages = point.getJSONArray("pages")
                 if (pages.length() !in 1..2) throw IOException("Invalid PDF page refs")
-                PdfBriefPoint(point.getString("text"), List(pages.length()) { pages.getInt(it) })
-            })
-        }, getString("limitations")))
+                PdfBriefPoint(point.getString("text"), List(pages.length()) {
+                    pages.getInt(it).also { number -> if (number < 1) throw IOException("Invalid PDF page number") }
+                })
+            }
+            pointCount += points.size
+            PdfBriefSection(section.getString("title"), points)
+        }
+        return SavedPdfBrief(template, getString("role"), date, PdfBriefContent(sections, getString("limitations")),
+            recordId = optString("recordId", "legacy:${template.id}"), hasOmissions = optBoolean("hasOmissions"),
+            updatedAt = optLong("updatedAt", date))
+    }
 
     private fun <T> encode(list: List<T>, item: (T) -> JSONObject) = JSONArray().apply { list.forEach { put(item(it)) } }
     private fun <T> decode(array: JSONArray, limit: Int, item: (JSONObject) -> T): List<T> {
@@ -159,6 +188,8 @@ internal class PdfBriefStore(private val directory: File, private val exists: (S
         private const val MAX_TEMPLATES = 32
         private const val MAX_ROLES = 32
         private const val MAX_BRIEFS = 64
+        private const val MAX_SAVED_SECTIONS = 128
+        private const val MAX_SAVED_POINTS = 1_000
 
         fun files(context: Context, id: String): List<File> {
             val base = File(context.noBackupFilesDir, "pdf-briefs-$id.json")

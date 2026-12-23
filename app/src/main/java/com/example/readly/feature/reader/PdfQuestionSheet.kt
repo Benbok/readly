@@ -3,25 +3,21 @@ package com.example.readly.feature.reader
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,11 +29,14 @@ import com.example.readly.domain.pdf.PdfDocumentText
 
 private const val PREVIEW_CHUNK_CHARS = 4_096
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun PdfQuestionSheet(
+internal fun PdfQuestionScreen(
     controller: PdfQuestionController,
+    documentTitle: String,
     role: String,
+    roleName: String,
+    roleReady: Boolean,
+    roleError: Boolean,
     onSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -45,17 +44,24 @@ internal fun PdfQuestionSheet(
     val ready = document as? PdfDocumentText.Ready
     val state = controller.state
     val focus = LocalFocusManager.current
-    var preview by remember { mutableStateOf(false) }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
+    var preview by rememberSaveable { mutableStateOf(false) }
+    val answer = state.answer
+    PdfAiPage(documentTitle, stringResource(if (answer == null) R.string.pdf_ask_title else R.string.chat_answer_caption),
+        state.sending, onDismiss) {
+        if (answer != null) {
+            LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item { Text(state.question, style = MaterialTheme.typography.titleMedium) }
+                item { Text(answer, style = MaterialTheme.typography.bodyLarge) }
+                item {
+                    TextButton(onClick = { controller.edit("") }) { Text(stringResource(R.string.pdf_brief_free_question)) }
+                }
+            }
+            return@PdfAiPage
+        }
         Column(
-            Modifier.fillMaxWidth().then(if (ready != null) Modifier.fillMaxHeight(0.84f) else Modifier)
-                .imePadding().padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
+            Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(stringResource(R.string.pdf_ask_title), style = MaterialTheme.typography.titleLarge)
             if (ready == null) {
                 if (document == PdfDocumentText.TooLarge) {
                     Text(stringResource(R.string.pdf_ask_too_large), style = MaterialTheme.typography.bodyMedium)
@@ -63,6 +69,11 @@ internal fun PdfQuestionSheet(
                 return@Column
             }
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item {
+                    val label = if (roleReady) stringResource(R.string.pdf_brief_active_role, roleName)
+                    else stringResource(if (roleError) R.string.pdf_brief_disk_error else R.string.pdf_ask_loading_role)
+                    Text(label, style = MaterialTheme.typography.bodySmall)
+                }
                 item {
                     Text(
                         stringResource(if (role.isBlank()) R.string.pdf_ask_send_note else R.string.pdf_ask_send_with_role),
@@ -97,12 +108,7 @@ internal fun PdfQuestionSheet(
                         }
                     }
                 }
-                state.answer?.let { answer ->
-                    item {
-                        Text(stringResource(R.string.chat_answer_caption), style = MaterialTheme.typography.titleMedium)
-                        Text(answer, style = MaterialTheme.typography.bodyLarge)
-                    }
-                }
+
                 item {
                     TextButton(onClick = { preview = !preview }) {
                         Text(stringResource(if (preview) R.string.pdf_ask_preview_hide else R.string.chat_preview_toggle))
@@ -123,7 +129,7 @@ internal fun PdfQuestionSheet(
                         focus.clearFocus()
                         preview = false
                         controller.send(role)
-                    }, enabled = state.question.isNotBlank()) { Text(stringResource(R.string.chat_send)) }
+                    }, enabled = roleReady && state.question.isNotBlank()) { Text(stringResource(R.string.chat_send)) }
                 }
             }
         }

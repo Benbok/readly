@@ -13,6 +13,7 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 
 internal enum class DeepSeekCheck { Ready, Rejected, NoBalance, RateLimited, Network, Unavailable }
@@ -24,10 +25,19 @@ internal sealed interface BookQuoteResult {
         val answer: String, val citations: List<BookQuoteCitation>, val card: CardCandidate? = null,
     ) : BookQuoteResult
     data object NotEnough : BookQuoteResult
-    data class Failed(val status: DeepSeekCheck, val error: QuoteReplyError? = null) : BookQuoteResult
+    data class Failed(
+        val status: DeepSeekCheck,
+        val error: QuoteReplyError? = null,
+        val pdfFormatIssue: PdfFormatIssue? = null,
+        val tokenUsage: PdfTokenUsage? = null,
+        val jsonDiagnostic: PdfJsonDiagnostic? = null,
+    ) : BookQuoteResult
 }
 
-internal enum class QuoteReplyError { EmptyContent, Truncated, InvalidJson, InvalidSelection, InvalidAnswer, UnsupportedStatus, ContextTooLarge }
+internal enum class QuoteReplyError {
+    EmptyContent, Truncated, InvalidJson, InvalidSelection, InvalidAnswer, UnsupportedStatus, ContextTooLarge,
+    RequestRejected, ProviderUnavailable, GenerationInterrupted, ContentFiltered, Timeout,
+}
 
 internal class DeepSeekClient(
     private val connect: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
@@ -93,9 +103,10 @@ internal class DeepSeekClient(
         return sendQuote(key, payload, sent, withCard, longContext = selected)
     }
 
-    fun askPdf(key: String, question: String, document: PdfDocumentText.Ready, role: String = ""): BookQuoteResult {
+    fun askPdf(key: String, question: String, document: PdfDocumentText.Ready, role: String = "",
+               onConnection: (HttpURLConnection) -> Unit = {}): BookQuoteResult {
         if (question.isBlank() || question.length > MAX_QUESTION_CHARS || document.pages.isEmpty()) return BookQuoteResult.NotEnough
-        if (role.length > PDF_ROLE_LIMIT) return unavailable(QuoteReplyError.InvalidAnswer)
+        if (role.length > PDF_ROLE_LIMIT) return pdfFailure(QuoteReplyError.InvalidAnswer, PdfFormatIssue.LocalSettings)
         if (document.pages.sumOf { it.text.length.toLong() } > PDF_DOCUMENT_TEXT_MAX_CHARS) {
             return unavailable(QuoteReplyError.ContextTooLarge)
         }
@@ -103,39 +114,46 @@ internal class DeepSeekClient(
         val payload = quotePayload(question, sent, AnswerMode.General, withCard = false,
             pdfPages = document.pageCount, pdfRole = role).encodeToByteArray()
         if (payload.size > MAX_SELECTION_REQUEST_BYTES) return unavailable(QuoteReplyError.ContextTooLarge)
-        return sendQuote(key, payload, sent, withCard = false, longContext = true, pdf = true)
+        return exchange(key, payload, longContext = true, pdf = true, failed = { it }, onConnection = onConnection) {
+            decodePdfContent(it, { error -> error }, maxTokens = MAX_TOKENS) { reply -> parseQuoteContent(reply, sent, withCard = false, pdf = true) }
+        }
     }
 
     private fun sendQuote(
         key: String, payload: ByteArray, sent: List<QuoteFragment>, withCard: Boolean,
-        longContext: Boolean, pdf: Boolean = false,
-    ): BookQuoteResult = exchange(key, payload, longContext, pdf, { it }) { parseQuoteReply(it, sent, withCard) }
+        longContext: Boolean,
+    ): BookQuoteResult = exchange(key, payload, longContext, false, { it }) { parseQuoteReply(it, sent, withCard) }
 
-    fun briefPdf(key: String, role: String, template: PdfBriefTemplate, document: PdfDocumentText.Ready): PdfBriefResult {
+    fun briefPdf(key: String, role: String, template: PdfBriefTemplate, document: PdfDocumentText.Ready,
+                 compact: Boolean = false, onConnection: (HttpURLConnection) -> Unit = {}): PdfBriefResult {
         if (!template.valid() || role.length > PDF_ROLE_LIMIT || document.pages.isEmpty()) {
-            return PdfBriefResult.Failed(unavailable(QuoteReplyError.InvalidAnswer))
+            return PdfBriefResult.Failed(pdfFailure(QuoteReplyError.InvalidAnswer, PdfFormatIssue.LocalSettings))
         }
         if (document.pages.sumOf { it.text.length.toLong() } > PDF_DOCUMENT_TEXT_MAX_CHARS) {
             return PdfBriefResult.Failed(unavailable(QuoteReplyError.ContextTooLarge))
         }
         val data = JSONObject().put("role", role).put("instruction", template.instruction)
             .put("pageCount", document.pageCount).put("fragments", JSONArray().apply {
-                document.pages.forEachIndexed { i, page ->
-                    put(JSONObject().put("id", "f$i").put("page", page.number).put("text", page.text))
+                document.pages.forEach { page ->
+                    put(JSONObject().put("id", "f${page.number}").put("page", page.number).put("text", page.text))
                 }
             })
-        val payload = completionPayload(PDF_BRIEF_RULES, data).encodeToByteArray()
+        val rules = if (compact) PDF_BRIEF_RULES + "\nCompact mode: return at most 3 sections and 6 points total, one short sentence and one short verbatim quote (at most 200 characters) per point. This overrides preferences for a longer or more detailed answer, including in the requested focus." else PDF_BRIEF_RULES
+        val payload = responsesPayload(rules, data, schema = pdfBriefSchema()).encodeToByteArray()
         if (payload.size > MAX_SELECTION_REQUEST_BYTES) return PdfBriefResult.Failed(unavailable(QuoteReplyError.ContextTooLarge))
-        return exchange(key, payload, longContext = true, pdf = true, failed = PdfBriefResult::Failed) { body ->
-            parsePdfBrief(body, document) { page, quote -> matchLocalQuote(page, quote) != null }
+        return exchange(key, payload, longContext = true, pdf = true, failed = PdfBriefResult::Failed,
+            responseLimit = MAX_PDF_BRIEF_RESPONSE_BYTES, endpoint = RESPONSES_ENDPOINT, onConnection = onConnection) { body ->
+            parsePdfBriefResponse(body, document, MAX_PDF_BRIEF_TOKENS)
         }
     }
 
     private fun <T> exchange(
         key: String, payload: ByteArray, longContext: Boolean, pdf: Boolean,
-        failed: (BookQuoteResult.Failed) -> T, decode: (String) -> T,
+        failed: (BookQuoteResult.Failed) -> T, responseLimit: Int = MAX_RESPONSE_BYTES,
+        endpoint: String = ENDPOINT,
+        onConnection: (HttpURLConnection) -> Unit = {}, decode: (String) -> T,
     ): T = try {
-        val connection = connect(URL(ENDPOINT))
+        val connection = connect(URL(endpoint))
         try {
             connection.requestMethod = "POST"
             connection.instanceFollowRedirects = false
@@ -145,20 +163,29 @@ internal class DeepSeekClient(
             connection.setRequestProperty("Authorization", "Bearer $key")
             connection.setRequestProperty("Content-Type", "application/json")
             connection.setFixedLengthStreamingMode(payload.size)
+            onConnection(connection)
             connection.outputStream.use { it.write(payload) }
             when (connection.responseCode) {
-                200 -> decode(readBounded(connection))
+                200 -> {
+                    val body = readBounded(connection, responseLimit)
+                    if (body != null) decode(body)
+                    else if (pdf) failed(pdfFailure(QuoteReplyError.InvalidJson, PdfFormatIssue.ResponseBytes))
+                    else failed(unavailable(QuoteReplyError.InvalidJson))
+                }
                 401 -> failed(BookQuoteResult.Failed(DeepSeekCheck.Rejected))
                 402 -> failed(BookQuoteResult.Failed(DeepSeekCheck.NoBalance))
                 413 -> failed(unavailable(QuoteReplyError.ContextTooLarge))
-                400, 422 -> failed(if (pdf && rejectsContextLength(connection)) unavailable(QuoteReplyError.ContextTooLarge)
-                    else unavailable())
+                400, 422 -> failed(unavailable(if (pdf) pdfRejection(connection) else null))
                 429 -> failed(BookQuoteResult.Failed(DeepSeekCheck.RateLimited))
+                408, 504 -> failed(unavailable(if (pdf) QuoteReplyError.Timeout else null))
+                in 500..599 -> failed(unavailable(if (pdf) QuoteReplyError.ProviderUnavailable else null))
                 else -> failed(unavailable())
             }
         } finally {
             connection.disconnect()
         }
+    } catch (_: SocketTimeoutException) {
+        if (pdf) failed(unavailable(QuoteReplyError.Timeout)) else failed(BookQuoteResult.Failed(DeepSeekCheck.Network))
     } catch (_: IOException) {
         failed(BookQuoteResult.Failed(DeepSeekCheck.Network))
     } catch (_: JSONException) {
@@ -208,7 +235,56 @@ internal class DeepSeekClient(
         return completionPayload(if (withCard) "$rules\n\n$INFOTHEQUE_RULES" else rules, data)
     }
 
-    private fun completionPayload(instruction: String, data: JSONObject): String = JSONObject().apply {
+    private fun responsesPayload(instruction: String, data: JSONObject, schema: JSONObject): String =
+        JSONObject().apply {
+            put("model", MODEL)
+            put("instructions", instruction)
+            put("input", data.toString())
+            put("reasoning", JSONObject().put("effort", "none"))
+            put("temperature", 0)
+            put("max_output_tokens", MAX_PDF_BRIEF_TOKENS)
+            put("stream", false)
+            put("store", false)
+            put("text", JSONObject().put("format", JSONObject()
+                .put("type", "json_schema")
+                .put("name", "pdf_brief")
+                .put("schema", schema)))
+        }.toString()
+
+    private fun pdfBriefSchema(): JSONObject {
+        val string = { JSONObject().put("type", "string") }
+        val sourceSchema = JSONObject()
+            .put("type", "object")
+            .put("additionalProperties", false)
+            .put("required", JSONArray().put("fragmentId").put("quote"))
+            .put("properties", JSONObject()
+                .put("fragmentId", string())
+                .put("quote", string()))
+        val pointSchema = JSONObject()
+            .put("type", "object")
+            .put("additionalProperties", false)
+            .put("required", JSONArray().put("text").put("sources"))
+            .put("properties", JSONObject()
+                .put("text", string())
+                .put("sources", JSONObject().put("type", "array").put("items", sourceSchema)))
+        val sectionSchema = JSONObject()
+            .put("type", "object")
+            .put("additionalProperties", false)
+            .put("required", JSONArray().put("title").put("points"))
+            .put("properties", JSONObject()
+                .put("title", string())
+                .put("points", JSONObject().put("type", "array").put("items", pointSchema)))
+        return JSONObject()
+            .put("type", "object")
+            .put("additionalProperties", false)
+            .put("required", JSONArray().put("status").put("sections").put("limitations"))
+            .put("properties", JSONObject()
+                .put("status", JSONObject().put("type", "string").put("enum", JSONArray().put("found").put("not_enough")))
+                .put("sections", JSONObject().put("type", "array").put("items", sectionSchema))
+                .put("limitations", string()))
+    }
+
+    private fun completionPayload(instruction: String, data: JSONObject, maxTokens: Int = MAX_TOKENS): String = JSONObject().apply {
             put("model", MODEL)
             put("messages", JSONArray().apply {
 
@@ -219,22 +295,29 @@ internal class DeepSeekClient(
             put("thinking", JSONObject().put("type", "disabled"))
             put("stream", false)
             put("temperature", 0)
-            put("max_tokens", MAX_TOKENS)
+            put("max_tokens", maxTokens)
         }.toString()
 
-    private fun rejectsContextLength(connection: HttpURLConnection): Boolean = try {
+    private fun pdfRejection(connection: HttpURLConnection): QuoteReplyError = try {
         val error = connection.errorStream?.use { it.readNBytes(4_096).decodeToString() }
             ?.let { JSONObject(it).optJSONObject("error") }
-        error?.optString("code") == "context_length_exceeded" ||
-            error?.optString("message")?.contains("maximum context length", ignoreCase = true) == true
+        val message = error?.optString("message").orEmpty().lowercase()
+        when {
+            "content exists risk" in message -> QuoteReplyError.ContentFiltered
+            error?.optString("code") == "context_length_exceeded" || "maximum context length" in message ||
+                (("context length" in message || "context window" in message || "input length" in message) &&
+                    ("exceed" in message || "too long" in message)) -> QuoteReplyError.ContextTooLarge
+            else -> QuoteReplyError.RequestRejected
+        }
     } catch (_: JSONException) {
-        false
+        QuoteReplyError.RequestRejected
+    } catch (_: IOException) {
+        QuoteReplyError.RequestRejected
     }
 
-    private fun readBounded(connection: HttpURLConnection): String {
-        val bytes = connection.inputStream.use { it.readNBytes(MAX_RESPONSE_BYTES + 1) }
-        if (bytes.size > MAX_RESPONSE_BYTES) throw JSONException("Response too large")
-        return bytes.decodeToString()
+    private fun readBounded(connection: HttpURLConnection, limit: Int): String? {
+        val bytes = connection.inputStream.use { it.readNBytes(limit + 1) }
+        return if (bytes.size > limit) null else bytes.decodeToString()
     }
 
     private fun parseQuoteReply(body: String, sent: List<QuoteFragment>, withCard: Boolean): BookQuoteResult {
@@ -244,13 +327,18 @@ internal class DeepSeekClient(
         if (choice.opt("finish_reason") != "stop") return unavailable(QuoteReplyError.Truncated)
         val content = choice.optJSONObject("message")?.opt("content") as? String
         if (content.isNullOrBlank()) return unavailable(QuoteReplyError.EmptyContent)
-        val reply = JSONObject(content)
+        return parseQuoteContent(JSONObject(content), sent, withCard, pdf = false)
+    }
+
+    private fun parseQuoteContent(reply: JSONObject, sent: List<QuoteFragment>, withCard: Boolean, pdf: Boolean): BookQuoteResult {
+        fun invalid(error: QuoteReplyError, issue: PdfFormatIssue) =
+            if (pdf) pdfFailure(error, issue) else unavailable(error)
         return when (reply.opt("status")) {
             "not_enough" -> BookQuoteResult.NotEnough
             "found" -> {
                 val answer = reply.opt("answer") as? String
                 if (answer.isNullOrBlank() || answer.length > AskBook.MAX_ANSWER_CHARS) {
-                    return unavailable(QuoteReplyError.InvalidAnswer)
+                    return invalid(QuoteReplyError.InvalidAnswer, PdfFormatIssue.Answer)
                 }
                 val quotes = reply.optJSONArray("citations") ?: return unavailable(QuoteReplyError.InvalidSelection)
                 if (quotes.length() !in 1..MAX_CITATIONS) return unavailable(QuoteReplyError.InvalidSelection)
@@ -270,7 +358,7 @@ internal class DeepSeekClient(
                 val card = if (withCard) reply.optJSONObject("card")?.toCandidate(citations.size) else null
                 BookQuoteResult.Found(answer.trim(), citations, card)
             }
-            else -> unavailable(QuoteReplyError.UnsupportedStatus)
+            else -> invalid(QuoteReplyError.UnsupportedStatus, PdfFormatIssue.Status)
         }
     }
 
@@ -301,12 +389,15 @@ internal class DeepSeekClient(
     companion object {
         const val MODEL = "deepseek-flash"
         private const val ENDPOINT = "https://api.deepseek.com/chat/completions"
+        private const val RESPONSES_ENDPOINT = "https://api.deepseek.com/responses"
         private const val MAX_QUESTION_CHARS = 1_000
         private const val MAX_FRAGMENTS = 8
         internal const val MAX_FRAGMENT_CHARS = 1_500
         private const val MAX_TOTAL_CHARS = 12_000
         private const val MAX_TOKENS = 4_096
+        private const val MAX_PDF_BRIEF_TOKENS = 24_576
         private const val MAX_RESPONSE_BYTES = 65_536
+        private const val MAX_PDF_BRIEF_RESPONSE_BYTES = 256 * 1024
         private const val MAX_SELECTION_REQUEST_BYTES = 5 * 1024 * 1024
 
         private const val PDF_QUOTE_RULES =

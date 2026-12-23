@@ -9,15 +9,17 @@ import com.example.readly.data.ai.BookQuoteResult
 import com.example.readly.data.ai.DeepSeekCheck
 import com.example.readly.data.ai.DeepSeekClient
 import com.example.readly.data.ai.DeepSeekKeyStore
+import com.example.readly.data.ai.PdfFormatIssue
 import com.example.readly.data.ai.QuoteReplyError
+import com.example.readly.data.ai.pdfHttpRequest
 import com.example.readly.data.library.BookRepository
 import com.example.readly.data.library.PdfTextRepository
 import com.example.readly.domain.pdf.PdfDocumentText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -64,47 +66,74 @@ internal class PdfQuestionController(context: Context, books: BookRepository, pr
 
     fun close() {
         request?.cancel()
-        state = PdfQuestionState()
+        state = PdfQuestionState(sending = state.sending)
     }
 
     fun cancel() {
         request?.cancel()
-        state = PdfQuestionState(question = state.question)
     }
 
     fun send(role: String) {
         val snapshot = document as? PdfDocumentText.Ready ?: return
         val question = state.question.trim()
-        if (question.isEmpty() || state.sending) return
+        if (question.isEmpty() || state.sending || request?.isCompleted == false) return
         state = PdfQuestionState(question = question, sending = true)
-        request = scope.launch {
-            val result = try {
-                withContext(Dispatchers.IO) {
-                    val key = keys.read() ?: return@withContext PdfQuestionState(question, message = R.string.chat_key_missing)
-                    ensureActive()
-                    when (val reply = client.askPdf(key, question, snapshot, role)) {
-                        is BookQuoteResult.Found -> PdfQuestionState(question, answer = reply.answer)
-                        BookQuoteResult.NotEnough -> PdfQuestionState(question, message = R.string.chat_no_context)
-                        is BookQuoteResult.Failed -> PdfQuestionState(question, message = reply.pdfErrorMessage())
-                    }
+        request = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val key = try { withContext(Dispatchers.IO) { keys.read() } }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { state = PdfQuestionState(question, message = R.string.ai_storage_error); return@launch }
+                if (key == null) {
+                    state = PdfQuestionState(question, message = R.string.chat_key_missing)
+                    return@launch
+                }
+                state = when (val reply = pdfHttpRequest { client.askPdf(key, question, snapshot, role, it) }) {
+                    is BookQuoteResult.Found -> PdfQuestionState(question, answer = reply.answer)
+                    BookQuoteResult.NotEnough -> PdfQuestionState(question, message = R.string.chat_no_context)
+                    is BookQuoteResult.Failed -> PdfQuestionState(question, message = reply.pdfErrorMessage())
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                PdfQuestionState(question, message = R.string.ai_storage_error)
+                state = PdfQuestionState(question, message = R.string.pdf_ai_no_reply)
+            } finally {
+                state = state.copy(sending = false)
             }
-            state = result
         }
     }
 
 }
 
-internal fun BookQuoteResult.Failed.pdfErrorMessage(brief: Boolean = false): Int = when {
+internal fun BookQuoteResult.Failed.pdfErrorMessage(brief: Boolean = false): Int = pdfFormatIssue?.messageRes() ?: when {
     error == QuoteReplyError.ContextTooLarge -> R.string.pdf_ask_too_large
     brief && error == QuoteReplyError.InvalidSelection -> R.string.pdf_brief_invalid_sources
+    error == QuoteReplyError.InvalidSelection -> R.string.pdf_ask_invalid_sources
+    error == QuoteReplyError.Truncated -> R.string.pdf_ai_truncated
+    error == QuoteReplyError.EmptyContent -> R.string.pdf_ai_empty
+    error == QuoteReplyError.RequestRejected -> R.string.pdf_ai_request_rejected
+    error == QuoteReplyError.ProviderUnavailable -> R.string.pdf_ai_provider_unavailable
+    error == QuoteReplyError.GenerationInterrupted -> R.string.pdf_ai_interrupted
+    error == QuoteReplyError.ContentFiltered -> R.string.pdf_ai_filtered
+    error == QuoteReplyError.Timeout -> R.string.pdf_ai_timeout
+    error != null -> R.string.pdf_ai_invalid_reply
     status == DeepSeekCheck.Rejected -> R.string.ai_rejected
     status == DeepSeekCheck.NoBalance -> R.string.ai_balance
     status == DeepSeekCheck.RateLimited -> R.string.ai_rate_limit
     status == DeepSeekCheck.Network -> R.string.ai_network
-    else -> R.string.chat_request_error
+    else -> R.string.pdf_ai_no_reply
+}
+
+private fun PdfFormatIssue.messageRes(): Int = when (this) {
+    PdfFormatIssue.Envelope -> R.string.pdf_ai_format_envelope
+    PdfFormatIssue.FinishReason -> R.string.pdf_ai_format_finish
+    PdfFormatIssue.JsonContent -> R.string.pdf_ai_format_content
+    PdfFormatIssue.Status -> R.string.pdf_ai_format_status
+    PdfFormatIssue.Sections -> R.string.pdf_ai_format_sections
+    PdfFormatIssue.Section -> R.string.pdf_ai_format_section
+    PdfFormatIssue.PointList -> R.string.pdf_ai_format_point_list
+    PdfFormatIssue.Point -> R.string.pdf_ai_format_point
+    PdfFormatIssue.Limitations -> R.string.pdf_ai_format_limitations
+    PdfFormatIssue.ResponseBytes -> R.string.pdf_ai_format_response_size
+    PdfFormatIssue.Answer -> R.string.pdf_ai_format_answer
+    PdfFormatIssue.LocalSettings -> R.string.pdf_ai_format_settings
 }

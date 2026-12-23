@@ -13,8 +13,8 @@ android {
         applicationId = "com.example.readly"
         minSdk = 34
         targetSdk = 37
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -35,6 +35,45 @@ android {
     buildFeatures {
         compose = true
     }
+}
+
+abstract class ReleaseNotesAsset : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val changelog: RegularFileProperty
+
+    @get:Input
+    abstract val version: Property<String>
+
+    @get:Input
+    abstract val code: Property<Int>
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val sections = changelog.get().asFile.readText().replace("\r\n", "\n")
+            .split(Regex("(?m)^## ")).drop(1)
+        val notes = sections.single { it.substringBefore('\n').trim() == version.get() }
+            .substringAfter('\n', "").trim()
+        require(notes.isNotBlank() && notes.length <= 16_000) { "Invalid release notes length" }
+        outputDirectory.file("release-notes.txt").get().asFile.apply {
+            parentFile.mkdirs()
+            writeText("${code.get()}\n$notes\n")
+        }
+    }
+}
+
+val changelogFile = rootProject.layout.projectDirectory.file("CHANGELOG.md")
+androidComponents.onVariants { variant ->
+    val output = variant.outputs.single()
+    val generator = tasks.register<ReleaseNotesAsset>("generate${variant.name.replaceFirstChar(Char::uppercaseChar)}ReleaseNotes") {
+        changelog.set(changelogFile)
+        version.set(output.versionName)
+        code.set(output.versionCode)
+    }
+    variant.sources.assets!!.addGeneratedSourceDirectory(generator, ReleaseNotesAsset::outputDirectory)
 }
 
 dependencies {

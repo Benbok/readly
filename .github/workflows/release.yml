@@ -1,0 +1,324 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ github.repository == 'Benbok/readly' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+      version_code: ${{ steps.metadata.outputs.version_code }}
+      application_id: ${{ steps.metadata.outputs.application_id }}
+      tag: ${{ steps.metadata.outputs.tag }}
+      asset_name: ${{ steps.metadata.outputs.asset_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Read release metadata
+        id: metadata
+        run: |
+          set -euo pipefail
+          python3 scripts/release_metadata.py metadata \
+            --gradle app/build.gradle.kts \
+            --changelog CHANGELOG.md \
+            --notes-file build/release/release-notes.md \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Test release metadata helpers
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0'
+
+      - name: Build release APK and run JVM tests
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleRelease :app:testDebugUnitTest --no-daemon --console=plain --stacktrace
+
+      - name: Verify built APK package and version
+        env:
+          APPLICATION_ID: ${{ steps.metadata.outputs.application_id }}
+          VERSION: ${{ steps.metadata.outputs.version }}
+          VERSION_CODE: ${{ steps.metadata.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          UNSIGNED="app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -f "$UNSIGNED"
+          BUILD_TOOLS="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/36.0.0"
+          test -x "$BUILD_TOOLS/aapt2"
+          "$BUILD_TOOLS/aapt2" dump badging "$UNSIGNED" > build/release/badging-unsigned.txt
+          python3 scripts/release_metadata.py verify-badging \
+            --file build/release/badging-unsigned.txt \
+            --expected-package "$APPLICATION_ID" \
+            --expected-version-name "$VERSION" \
+            --expected-version-code "$VERSION_CODE"
+          install -m 0644 "$UNSIGNED" build/release/unsigned.apk
+
+      - name: Upload release input
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-input
+          path: |
+            build/release/unsigned.apk
+            build/release/release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    if: ${{ github.repository == 'Benbok/readly' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      VERSION_CODE: ${{ needs.build.outputs.version_code }}
+      APPLICATION_ID: ${{ needs.build.outputs.application_id }}
+      TAG: ${{ needs.build.outputs.tag }}
+      ASSET_NAME: ${{ needs.build.outputs.asset_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android build-tools 36.0.0
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'build-tools;36.0.0'
+
+      - name: Download release input
+        uses: actions/download-artifact@v8
+        with:
+          name: release-input
+          path: build/release
+
+      - name: Preflight release checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -s build/release/unsigned.apk
+          test -s build/release/release-notes.md
+
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::error::Tag $TAG already exists locally; refusing to overwrite."
+            exit 1
+          fi
+
+          REMOTE_TAG_REFS="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+          if [ -n "$REMOTE_TAG_REFS" ]; then
+            echo "::error::Tag $TAG already exists on origin; refusing to overwrite."
+            exit 1
+          fi
+
+          ALL_RELEASE_TAGS="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName')"
+          if printf '%s\n' "$ALL_RELEASE_TAGS" | grep -Fxq "$TAG"; then
+            echo "::error::GitHub release $TAG already exists; refusing to overwrite."
+            exit 1
+          fi
+
+          SEMVER_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          PUBLISHED_RELEASES="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 100 --json tagName,isPrerelease --jq '.[] | select(.isPrerelease == false) | .tagName')"
+          PUBLISHED_TAGS="$(printf '%s\n' "$PUBLISHED_RELEASES" | grep -E "$SEMVER_TAG_RE" | sort -V || true)"
+          PREV_TAG=""
+          if [ -n "$PUBLISHED_TAGS" ]; then
+            PREV_TAG="$(printf '%s\n' "$PUBLISHED_TAGS" | tail -n 1)"
+          else
+            PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -E "$SEMVER_TAG_RE" | head -n 1 || true)"
+            if [ -n "$PREV_TAG" ]; then
+              echo "No published GitHub release found; comparing against latest version tag $PREV_TAG."
+            fi
+          fi
+
+          if [ -z "$PREV_TAG" ]; then
+            echo "No previous release tag found; versionCode monotonicity check skipped."
+          else
+            if ! git cat-file -e "$PREV_TAG:app/build.gradle.kts" 2>/dev/null; then
+              echo "::error::Previous release tag $PREV_TAG has no app/build.gradle.kts."
+              exit 1
+            fi
+            git show "$PREV_TAG:app/build.gradle.kts" > "$RUNNER_TEMP/previous-build.gradle.kts"
+            python3 scripts/release_metadata.py check-version-code \
+              --current app/build.gradle.kts \
+              --previous "$RUNNER_TEMP/previous-build.gradle.kts" \
+              --previous-label "$PREV_TAG"
+          fi
+
+      - name: Validate signer pin variable
+        env:
+          RELEASE_CERT_SHA256: ${{ vars.RELEASE_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_CERT_SHA256:-}" ]; then
+            echo "::error::Repository variable RELEASE_CERT_SHA256 is not configured."
+            exit 1
+          fi
+
+      - name: Align and sign release APK
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for name in RELEASE_KEYSTORE_BASE64 RELEASE_KEYSTORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required release secret: $name"
+              exit 1
+            fi
+          done
+
+          BUILD_TOOLS="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/36.0.0"
+          KEYSTORE="$RUNNER_TEMP/readly-release-keystore"
+          ALIGNED="$RUNNER_TEMP/readly-aligned.apk"
+          cleanup() { rm -f "$KEYSTORE" "$ALIGNED"; }
+          trap cleanup EXIT
+
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$KEYSTORE"
+          if [ ! -s "$KEYSTORE" ]; then
+            echo "::error::Decoded release keystore is empty."
+            exit 1
+          fi
+
+          "$BUILD_TOOLS/zipalign" -P 16 -f 4 build/release/unsigned.apk "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias "$RELEASE_KEY_ALIAS" \
+            --ks-pass env:RELEASE_KEYSTORE_PASSWORD \
+            --key-pass env:RELEASE_KEY_PASSWORD \
+            --v4-signing-enabled false \
+            --in "$ALIGNED" \
+            --out "build/release/$ASSET_NAME"
+
+      - name: Verify signed APK
+        env:
+          RELEASE_CERT_SHA256: ${{ vars.RELEASE_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/36.0.0"
+          APK="build/release/$ASSET_NAME"
+          test -s "$APK"
+
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/apksigner-verify.txt"
+          python3 scripts/release_metadata.py verify-signer \
+            --file "$RUNNER_TEMP/apksigner-verify.txt" \
+            --expected-sha256 "$RELEASE_CERT_SHA256"
+
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" > "$RUNNER_TEMP/signed-badging.txt"
+          python3 scripts/release_metadata.py verify-badging \
+            --file "$RUNNER_TEMP/signed-badging.txt" \
+            --expected-package "$APPLICATION_ID" \
+            --expected-version-name "$VERSION" \
+            --expected-version-code "$VERSION_CODE"
+
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
+
+          sha256sum "$APK" | awk '{print $1}' > "$RUNNER_TEMP/asset-sha256.txt"
+          echo "Verified $APK sha256=$(cat "$RUNNER_TEMP/asset-sha256.txt")"
+          unzip -p "$APK" assets/release-notes.txt > "$RUNNER_TEMP/apk-notes.txt"
+          test "$(head -n 1 "$RUNNER_TEMP/apk-notes.txt")" = "$VERSION_CODE"
+          tail -n +2 "$RUNNER_TEMP/apk-notes.txt" | cmp - build/release/release-notes.md
+          python3 scripts/release_metadata.py update-manifest \
+            --repository "$GITHUB_REPOSITORY" --apk "$APK" \
+            --notes-file build/release/release-notes.md --output build/release/readly-update.json
+
+      - name: Create annotated tag
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Readly $VERSION" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" "build/release/$ASSET_NAME" build/release/readly-update.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Readly $VERSION" \
+            --notes-file build/release/release-notes.md \
+            --latest
+
+      - name: Verify published release (gh readback)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release-readback.json"
+          python3 scripts/release_metadata.py verify-release \
+            --release-json "$RUNNER_TEMP/release-readback.json" \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --asset-name "$ASSET_NAME" \
+            --asset-sha256 "$(cat "$RUNNER_TEMP/asset-sha256.txt")" \
+            --notes-file build/release/release-notes.md
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern readly-update.json --dir "$RUNNER_TEMP"
+          cmp build/release/readly-update.json "$RUNNER_TEMP/readly-update.json"
+
+          LATEST_TAG="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          if [ "$LATEST_TAG" != "$TAG" ]; then
+            echo "::error::releases/latest returned $LATEST_TAG, expected $TAG."
+            exit 1
+          fi
+
+          TAG_OBJECT_TYPE="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.type)"
+          if [ "$TAG_OBJECT_TYPE" != "tag" ]; then
+            echo "::error::Remote ref refs/tags/$TAG is $TAG_OBJECT_TYPE, expected an annotated tag."
+            exit 1
+          fi
+          TAG_OBJECT_SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)"
+          PEELED_SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_OBJECT_SHA" --jq .object.sha)"
+          if [ "$PEELED_SHA" != "$GITHUB_SHA" ]; then
+            echo "::error::Annotated tag $TAG points to $PEELED_SHA, expected $GITHUB_SHA."
+            exit 1
+          fi
+
+          {
+            echo "### Readly $VERSION published"
+            echo "- Tag: \`$TAG\`"
+            echo "- Asset: \`$ASSET_NAME\`"
+            echo "- APK SHA-256: \`$(cat "$RUNNER_TEMP/asset-sha256.txt")\`"
+            echo "- Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -31,7 +31,7 @@ internal data class PdfSearchHit(
 
 /** One result per page. Fold after normalization so snippet offsets match the displayed text. */
 internal class PdfTextMatcher(query: String) {
-    private val normalizedQuery = compact(query.take(PDF_QUERY_LIMIT))
+    private val normalizedQuery = compactPdfText(query.take(PDF_QUERY_LIMIT))
     private val needle = fold(normalizedQuery)
     val isEmpty: Boolean get() = needle.isEmpty()
 
@@ -48,7 +48,7 @@ internal class PdfTextMatcher(query: String) {
             }
             raw.append(block)
         }
-        val text = compact(raw)
+        val text = compactPdfText(raw)
         if (text.isEmpty()) return PdfPageMatch(null, hasText = false, partial = partial, matchCount = 0)
         if (isEmpty) return PdfPageMatch(null, hasText = true, partial = partial, matchCount = 0)
 
@@ -56,7 +56,7 @@ internal class PdfTextMatcher(query: String) {
         var folded = fold(searchText)
         var firstStart = folded.indexOf(needle)
         if (firstStart < 0 && hasLineBreakHyphen(raw)) {
-            val dehyphenated = compact(raw, joinLineBreakHyphens = true)
+            val dehyphenated = compactPdfText(raw, joinLineBreakHyphens = true)
             val dehyphenatedFolded = fold(dehyphenated)
             val retryStart = dehyphenatedFolded.indexOf(needle)
             if (retryStart >= 0) {
@@ -120,7 +120,18 @@ internal class PdfTextMatcher(query: String) {
         return false
     }
 
-    private fun compact(text: CharSequence, joinLineBreakHyphens: Boolean = false): String = buildString {
+    private fun fold(text: String): String = buildString(text.length) {
+        val lower = text.lowercase(Locale.ROOT)
+        for (char in lower) append(if (char == 'ё') 'е' else char)
+    }
+}
+
+private fun isHyphen(c: Char): Boolean = c == '-' || c == '\u2010' || c == '\u2011'
+
+private fun isInvisible(c: Char): Boolean =
+    c == '\u00ad' || c == '\u200b' || c == '\u200c' || c == '\u200d' || c == '\ufeff' || c == '\u0000'
+
+internal fun compactPdfText(text: CharSequence, joinLineBreakHyphens: Boolean = false): String = buildString {
         val normalized = Normalizer.normalize(text, Normalizer.Form.NFKC)
         var whitespace = false
         var i = 0
@@ -153,15 +164,4 @@ internal class PdfTextMatcher(query: String) {
             }
             i++
         }
-    }
-
-    private fun isHyphen(c: Char): Boolean = c == '-' || c == '\u2010' || c == '\u2011'
-
-    private fun isInvisible(c: Char): Boolean =
-        c == '\u00ad' || c == '\u200b' || c == '\u200c' || c == '\u200d' || c == '\ufeff' || c == '\u0000'
-
-    private fun fold(text: String): String = buildString(text.length) {
-        val lower = text.lowercase(Locale.ROOT)
-        for (char in lower) append(if (char == 'ё') 'е' else char)
-    }
 }

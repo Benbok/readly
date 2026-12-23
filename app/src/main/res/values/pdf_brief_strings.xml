@@ -22,7 +22,13 @@
     <string name="pdf_brief_title_input">Название промпта</string>
     <string name="pdf_brief_prompt_input">Текст промпта</string>
     <string name="pdf_brief_generate">Сгенерировать</string>
-    <string name="pdf_brief_update">Обновить разбор</string>
+    <string name="pdf_brief_generate_compact">Сгенерировать кратко</string>
+    <string name="pdf_brief_invalid_fields">Проверьте название и текст инструкции.</string>
+    <string name="pdf_brief_empty_role_hint">Пустая инструкция снимет локальную роль с этого PDF.</string>
+    <string name="pdf_ai_cancel_title">Отменить генерацию?</string>
+    <string name="pdf_ai_continue">Продолжить ожидание</string>
+    <string name="pdf_brief_update">Дополнить разбор</string>
+    <string name="pdf_brief_run_current">Разобрать по текущей версии</string>
 
     <string name="pdf_brief_free_question">Задать вопрос</string>
     <string name="pdf_brief_send_note">В DeepSeek уйдут роль, шаблон и доступный текст всех страниц. Файл и изображения не отправляются.</string>
@@ -31,12 +37,25 @@
     <string name="pdf_brief_old_settings">Создан с другой версией роли или шаблона.</string>
     <string name="pdf_brief_limits">Ограничения разбора</string>
     <string name="pdf_brief_disk_error">Не удалось прочитать или сохранить разборы и настройки PDF.</string>
+    <string name="pdf_brief_capacity_error">Достигнут лимит хранения разборов PDF. Новый результат не сохранён. Прежние записи не изменились.</string>
     <string name="pdf_brief_not_ready">Текст PDF ещё не подготовлен или недоступен.</string>
-    <string name="pdf_brief_invalid_sources">ИИ не подтвердил пункты цитатами из PDF. Новый разбор не сохранён.</string>
+    <string name="pdf_brief_invalid_sources">Не удалось сверить цитаты ни для одного пункта. Новый разбор не сохранён. Можно попробовать краткий разбор по тому же PDF.</string>
+    <string name="pdf_brief_partial_title">Неполный разбор</string>
+    <string name="pdf_brief_partial_note">Сохранены пункты, чьи цитаты удалось сверить. В одном или нескольких ответах были пропуски; дополнения не гарантируют, что они восполнены.</string>
     <string name="pdf_brief_clinical">Суть клинрека</string>
     <string name="pdf_brief_clinical_prompt">Сделай краткий конспект для врача. Разделы: к кому применимо; главное для диагностики; тактика и наблюдение; исключения, меняющие решение. Указывай пороги только вместе с единицами и условиями. Отличай рекомендации от комментариев. Не добавляй уровень убедительности, если его нет у конкретной рекомендации.</string>
     <string name="pdf_brief_diagnostics">Диагностика по шагам</string>
     <string name="pdf_brief_diagnostics_prompt">Собери диагностические шаги из PDF для врача. Укажи контекст, что и зачем проверяется, когда обследование уточняется или меняется. Не достраивай последовательность, если документ её не задаёт. Отдельно отметь условия и исключения.</string>
     <string name="pdf_brief_indications">Показания и ограничения</string>
     <string name="pdf_brief_indications_prompt">Собери ключевые показания, противопоказания и ограничения из PDF. Сохраняй условия и группы пациентов. Отличай отсутствие данных от противопоказания. Не переноси выводы между группами и не восстанавливай значения по заголовкам графиков.</string>
+    <string name="pdf_brief_copy">Копировать</string>
+    <string name="pdf_brief_copied">Скопировано</string>
+    <string name="pdf_brief_section_expand">Развернуть раздел</string>
+    <string name="pdf_brief_section_collapse">Свернуть раздел</string>
+    <plurals name="pdf_brief_points_count">
+        <item quantity="one">%1$d пункт</item>
+        <item quantity="few">%1$d пункта</item>
+        <item quantity="many">%1$d пунктов</item>
+        <item quantity="other">%1$d пункта</item>
+    </plurals>
 </resources>

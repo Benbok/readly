@@ -48,6 +48,9 @@ import com.example.readly.feature.companion.CompanionScreen
 import com.example.readly.feature.manga.MangaReaderActivity
 import com.example.readly.feature.reader.ComicReaderActivity
 import com.example.readly.feature.profile.ProfileActivity
+import com.example.readly.feature.profile.WhatsNewDialog
+import com.example.readly.data.updates.AppUpdates
+import com.example.readly.data.updates.InstalledNotes
 import com.example.readly.feature.reader.PdfReaderActivity
 import com.example.readly.feature.reader.ReaderActivity
 import com.example.readly.ui.theme.ReadlyTheme
@@ -61,11 +64,14 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val model by lazy { ViewModelProvider(this)[LibraryViewModel::class.java] }
     private val companion by lazy { ViewModelProvider(this)[CompanionModel::class.java] }
+    private val updates by lazy { AppUpdates(applicationContext) }
+    private var ordinaryLaunch by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (intent.action == Intent.ACTION_MAIN) companion.firstLaunch()
+        ordinaryLaunch = intent.action == Intent.ACTION_MAIN
+        if (ordinaryLaunch) companion.firstLaunch()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) { model.externalOpens.collect(::openBook) }
         }
@@ -100,6 +106,17 @@ class MainActivity : ComponentActivity() {
                     },
                 )
                 CompanionIntro(companion) { model.section = LibrarySection.READLYBOT }
+                var notes by remember { mutableStateOf<InstalledNotes?>(null) }
+                LaunchedEffect(ordinaryLaunch, companion.showIntro) {
+                    notes = if (ordinaryLaunch && !companion.showIntro) updates.unseenNotes() else null
+                }
+                if (ordinaryLaunch && !companion.showIntro) notes?.let { current ->
+                    val version = remember { packageManager.getPackageInfo(packageName, 0).versionName.orEmpty() }
+                    WhatsNewDialog(version, current.text) {
+                        updates.acknowledge(current)
+                        notes = null
+                    }
+                }
             }
         }
         if (savedInstanceState == null) receiveBook(intent)
@@ -107,6 +124,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
+        ordinaryLaunch = intent.action == Intent.ACTION_MAIN
         if (intent.action == Intent.ACTION_VIEW || intent.action == Intent.ACTION_SEND) companion.closeForExternalImport()
         receiveBook(intent)
     }

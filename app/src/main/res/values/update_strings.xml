@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="updates_title">Обновления</string>
+    <string name="updates_check">Проверить обновления</string>
+    <string name="updates_current">У вас актуальная версия Readly.</string>
+    <string name="updates_checking">Проверяем обновления…</string>
+    <string name="updates_available">Доступна версия %1$s</string>
+    <string name="updates_missing_apk">Версия %1$s опубликована, но установочный APK пока недоступен.</string>
+    <string name="updates_download">Скачать обновление</string>
+    <string name="updates_downloading">Скачиваем обновление…</string>
+    <string name="updates_ready">Обновление проверено и готово к установке.</string>
+    <string name="updates_install">Установить</string>
+    <string name="updates_allow_install">Разрешить установку</string>
+    <string name="updates_allow_hint">Разрешите Readly устанавливать приложения в настройках Android, затем вернитесь и нажмите «Установить».</string>
+    <string name="updates_check_failed">Не удалось проверить обновления. Попробуйте ещё раз.</string>
+    <string name="updates_download_failed">Не удалось скачать обновление. Попробуйте ещё раз.</string>
+    <string name="updates_invalid">Этот APK не подходит для обновления установленного Readly: не совпала версия, подпись или контрольная сумма.</string>
+    <string name="updates_install_failed">Не удалось открыть установщик. Если файл удалён, скачайте обновление заново.</string>
+    <string name="updates_whats_new">Что нового</string>
+    <string name="updates_whats_new_version">Что нового в Readly %1$s</string>
+    <string name="updates_close">Закрыть</string>
+</resources>

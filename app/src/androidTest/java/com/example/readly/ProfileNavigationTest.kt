@@ -39,6 +39,10 @@ class ProfileNavigationTest {
 
             click("О приложении")
             await("Версия $version")
+            await("Проверить обновления")
+            click("Что нового")
+            await("Что нового в Readly $version")
+            click("Закрыть")
             scenario.recreate()
             await("Версия $version")
             click("Назад")

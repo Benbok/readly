@@ -1,9 +1,43 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="pdf_ask_title">Спросить по PDF</string>
+    <string name="pdf_ask_loading_role">Загружаются настройки роли для этого PDF.</string>
     <string name="pdf_ask_send_note">В DeepSeek уйдут вопрос и текст со всех страниц PDF, независимо от места чтения. Сам файл и изображения не отправляются.</string>
     <string name="pdf_ask_send_with_role">В DeepSeek уйдут роль, вопрос и доступный текст всех страниц PDF. Файл и изображения не отправляются.</string>
     <string name="pdf_ask_text_pages">Извлечён текст: %1$d из %2$d стр. Страницы без текстового слоя не отправляются.</string>
     <string name="pdf_ask_too_large">Текст PDF не помещается в один запрос. Чтобы не отвечать по части документа, Readly не сокращает контекст.</string>
     <string name="pdf_ask_preview_hide">Скрыть предпросмотр</string>
+    <string name="pdf_ai_truncated">DeepSeek остановился до завершения ответа (лимит генерации или контекста). Попробуй запросить более короткий ответ.</string>
+    <string name="pdf_ai_truncated_usage">Токены: вход %1$d, выход %2$d / %3$d.</string>
+    <string name="pdf_ai_truncated_usage_reasoning">Токены: вход %1$d, выход %2$d / %3$d (рассуждения: %4$d).</string>
+    <string name="pdf_ai_truncated_usage_prompt">Токены на входе: %1$d.</string>
+    <string name="pdf_ai_json_diag">Ответ: %1$d симв., структура: %2$s.</string>
+    <string name="pdf_ai_json_diag_offset">Ответ: %1$d симв., структура: %2$s, поз. %3$d.</string>
+    <string name="pdf_ai_json_kind_not_string">не строка</string>
+    <string name="pdf_ai_json_kind_fence">код-блок</string>
+    <string name="pdf_ai_json_kind_array">массив</string>
+    <string name="pdf_ai_json_kind_quoted">строка в кавычках</string>
+    <string name="pdf_ai_json_kind_truncated">не закрыт</string>
+    <string name="pdf_ai_json_kind_syntax">синтаксис</string>
+    <string name="pdf_ai_empty">DeepSeek вернул пустой ответ. Попробуй ещё раз или уточни промпт.</string>
+    <string name="pdf_ai_request_rejected">DeepSeek отклонил параметры запроса. Сократи или уточни промпт и попробуй ещё раз.</string>
+    <string name="pdf_ai_provider_unavailable">Сервис DeepSeek временно недоступен. Попробуй позже.</string>
+    <string name="pdf_ai_interrupted">DeepSeek прервал генерацию. Попробуй ещё раз.</string>
+    <string name="pdf_ai_filtered">Фильтр DeepSeek остановил генерацию ответа.</string>
+    <string name="pdf_ai_timeout">DeepSeek не ответил вовремя. Попробуй ещё раз.</string>
+    <string name="pdf_ai_invalid_reply">Не удалось прочитать ответ DeepSeek (PDF-F00).</string>
+    <string name="pdf_ai_format_envelope">В ответе DeepSeek нет ожидаемого сообщения (PDF-F01).</string>
+    <string name="pdf_ai_format_finish">В ответе DeepSeek нет распознанной причины завершения (PDF-F02).</string>
+    <string name="pdf_ai_format_content">Не удалось прочитать JSON внутри ответа DeepSeek (PDF-F03).</string>
+    <string name="pdf_ai_format_status">В ответе DeepSeek отсутствует или не распознан статус разбора (PDF-F04).</string>
+    <string name="pdf_ai_format_sections">В ответе нет допустимого списка разделов (PDF-F05).</string>
+    <string name="pdf_ai_format_section">Один из разделов или его заголовок не соответствует формату (PDF-F06).</string>
+    <string name="pdf_ai_format_point_list">Список пунктов отсутствует, пуст или превышает лимит (PDF-F07).</string>
+    <string name="pdf_ai_format_point">Текст одного из пунктов отсутствует, слишком длинный или не является строкой (PDF-F08).</string>
+    <string name="pdf_ai_format_limitations">Поле «Ограничения» слишком длинное или не является текстом (PDF-F09).</string>
+    <string name="pdf_ai_format_response_size">Ответ DeepSeek превысил лимит размера в Readly. Текст PDF не обрезался (PDF-F10).</string>
+    <string name="pdf_ai_format_answer">В ответе DeepSeek нет текста ответа или он слишком длинный (PDF-F11).</string>
+    <string name="pdf_ai_format_settings">Проверьте настройки шаблона или роли и наличие текста PDF. Запрос не отправлен (PDF-F12).</string>
+    <string name="pdf_ask_invalid_sources">Не удалось сверить цитаты ответа с PDF.</string>
+    <string name="pdf_ai_no_reply">Не удалось получить пригодный ответ от DeepSeek. Попробуй ещё раз.</string>
 </resources>

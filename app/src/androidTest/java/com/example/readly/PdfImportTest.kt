@@ -168,7 +168,7 @@ class PdfImportTest {
     }
 
     @Test fun savedBriefOpensWithoutGenerationAndNavigatesToItsSourcePage() {
-        val input = fixture(pages = 3)
+        val input = fixture(hasText = false, pages = 3)
         val id = try { runBlocking { repository.importDownloadedFile(input, "brief.pdf").id } } finally { input.delete() }
         val store = PdfBriefStore(context, repository)
         try {
@@ -176,14 +176,24 @@ class PdfImportTest {
             runBlocking {
                 val point = PdfBriefPoint("Проверочный результат", listOf(3))
                 val content = PdfBriefContent(listOf(PdfBriefSection("Вывод", listOf(point))))
-                store.saveBrief(id, SavedPdfBrief(template, "", 1, content))
+                store.saveBrief(id, SavedPdfBrief(template, "", 1, content, hasOmissions = true))
+                store.saveTemplate(template.copy(title = "Второй разбор", instruction = "Собери шаги"))
+                store.saveBrief(id, SavedPdfBrief(template.copy(title = "Второй разбор", instruction = "Собери шаги"), "", 2,
+                    PdfBriefContent(listOf(PdfBriefSection("Шаги", listOf(point.copy(text = "Другой ответ")))))))
                 assertTrue(PdfBriefStore.files(context, id).first().exists())
             }
             ActivityScenario.launch<PdfReaderActivity>(Intent(context, PdfReaderActivity::class.java)
-                .putExtra(ReaderActivity.BOOK_ID, id)).use {
+                .putExtra(ReaderActivity.BOOK_ID, id)).use { scenario ->
                 waitForPdfLabel(context.getString(R.string.pdf_briefs_title), click = true)
+                waitForPdfLabel("Второй разбор", click = true)
+                waitForPdfLabel("Другой ответ")
+                assertNull(findPdfLabel(context.getString(R.string.pdf_search_title)))
+                waitForPdfLabel(context.getString(R.string.back), click = true)
                 waitForPdfLabel(template.title, click = true)
                 waitForPdfLabel("Проверочный результат")
+                scenario.recreate()
+                waitForPdfLabel("Проверочный результат")
+                waitForPdfLabel(context.getString(R.string.pdf_brief_partial_title))
                 waitForPdfLabel(context.getString(R.string.pdf_outline_page, 3), click = true)
                 val deadline = SystemClock.uptimeMillis() + 4_000
                 while (repository.pdfPosition(id) != 2 && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(50)

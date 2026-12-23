@@ -48,6 +48,9 @@ internal class DeepSeekQuoteSelector(
         QuoteReplyError.InvalidAnswer -> QuoteError.InvalidAnswer
         QuoteReplyError.ContextTooLarge -> QuoteError.ContextTooLarge
         QuoteReplyError.InvalidJson, QuoteReplyError.InvalidSelection, QuoteReplyError.UnsupportedStatus -> QuoteError.InvalidReply
+        QuoteReplyError.RequestRejected, QuoteReplyError.ProviderUnavailable,
+        QuoteReplyError.GenerationInterrupted, QuoteReplyError.ContentFiltered -> QuoteError.Unavailable
+        QuoteReplyError.Timeout -> QuoteError.Network
         null -> when (status) {
             DeepSeekCheck.Rejected -> QuoteError.Rejected
             DeepSeekCheck.NoBalance -> QuoteError.NoBalance

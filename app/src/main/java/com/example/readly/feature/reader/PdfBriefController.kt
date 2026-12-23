@@ -8,6 +8,10 @@ import com.example.readly.R
 import com.example.readly.data.ai.DeepSeekClient
 import com.example.readly.data.ai.DeepSeekKeyStore
 import com.example.readly.data.ai.PdfBriefResult
+import com.example.readly.data.ai.PdfJsonDiagnostic
+import com.example.readly.data.ai.PdfTokenUsage
+import com.example.readly.data.ai.pdfHttpRequest
+import com.example.readly.data.pdf.PdfBriefCapacityExceeded
 import com.example.readly.data.pdf.PdfBriefStore
 import com.example.readly.domain.pdf.*
 import kotlinx.coroutines.*
@@ -33,14 +37,29 @@ internal class PdfBriefController(
 
     var roles by mutableStateOf<List<PdfBriefRole>>(emptyList())
         private set
-    val templates: List<PdfBriefTemplate> get() = (overrides + defaults.filter { base -> overrides.none { it.id == base.id } })
+    val templates: List<PdfBriefTemplate> get() = defaults.map { base -> overrides.firstOrNull { it.id == base.id } ?: base } +
+        overrides.filter { custom -> defaults.none { it.id == custom.id } }
     val saved get() = stored?.saved.orEmpty()
     val selectedRoleId get() = stored?.roleId
     val selectedRole get() = roles.firstOrNull { it.id == selectedRoleId }
     val role get() = selectedRole?.instruction ?: stored?.role.orEmpty()
+
+    fun savedFor(template: PdfBriefTemplate): SavedPdfBrief? = saved.firstOrNull { it.matchesVersion(template, role) }
+
+    fun savedTitle(brief: SavedPdfBrief): String = templates.firstOrNull {
+        it.id == brief.template.id && it.instruction == brief.template.instruction
+    }?.title ?: brief.template.title
+
+    fun currentTemplate(brief: SavedPdfBrief): PdfBriefTemplate =
+        templates.firstOrNull { it.id == brief.template.id } ?: brief.template
+
     var canGenerate by mutableStateOf(false)
         private set
     var message by mutableStateOf<Int?>(null)
+        private set
+    var tokenUsage by mutableStateOf<PdfTokenUsage?>(null)
+        private set
+    var jsonDiagnostic by mutableStateOf<PdfJsonDiagnostic?>(null)
         private set
     var loadError by mutableStateOf(false)
         private set
@@ -73,12 +92,10 @@ internal class PdfBriefController(
         }
     }
 
-    fun prepare() { message = null; latest = null }
+    fun prepare() { message = null; tokenUsage = null; jsonDiagnostic = null; latest = null }
 
     fun cancel() {
         request?.cancel()
-        request = null
-        sending = false
     }
 
     fun close() { cancel(); prepare() }
@@ -95,15 +112,16 @@ internal class PdfBriefController(
 
     fun saveNamedRole(role: PdfBriefRole?, title: String, instruction: String, done: () -> Unit) {
         val preset = PdfBriefRole(role?.id ?: UUID.randomUUID().toString(), title.trim(), instruction.trim())
-        if (!preset.valid()) return
+        if (!preset.valid()) { message = R.string.pdf_brief_invalid_fields; return }
         save(done) { roles = store.saveNamedRole(preset) }
     }
 
     fun saveTemplate(template: PdfBriefTemplate?, title: String, instruction: String, done: (PdfBriefTemplate) -> Unit) {
         val snapshot = PdfBriefTemplate(template?.id ?: UUID.randomUUID().toString(), title.trim(), instruction.trim())
-        if (!snapshot.valid()) return
+        if (!snapshot.valid()) { message = R.string.pdf_brief_invalid_fields; return }
         save({ done(snapshot) }) { overrides = store.saveTemplate(snapshot) }
     }
+
 
     private fun save(done: () -> Unit, write: suspend () -> Unit) {
         if (busy || sending || !canGenerate) return
@@ -119,30 +137,39 @@ internal class PdfBriefController(
         }
     }
 
-    fun generate(template: PdfBriefTemplate, document: PdfDocumentText.Ready) {
+    fun generate(template: PdfBriefTemplate, document: PdfDocumentText.Ready, compact: Boolean = false) {
         val documentId = id ?: return
-        if (busy || sending || !canGenerate) return
+        if (busy || sending || request?.isCompleted == false || !canGenerate) return
         val roleSnapshot = role
         prepare()
         sending = true
-        request = scope.launch {
+        request = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 val key = try { withContext(Dispatchers.IO) { readKey() } }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { message = R.string.ai_storage_error; return@launch }
                 if (key == null) { message = R.string.chat_key_missing; return@launch }
-                val reply = withContext(Dispatchers.IO) { ensureActive(); client.briefPdf(key, roleSnapshot, template, document) }
+                val reply = pdfHttpRequest { client.briefPdf(key, roleSnapshot, template, document, compact, it) }
                 when (reply) {
                     is PdfBriefResult.Found -> {
-                        val brief = SavedPdfBrief(template, roleSnapshot, System.currentTimeMillis(), reply.content)
-                        stored = store.saveBrief(documentId, brief)
-                        latest = brief
+                        val brief = SavedPdfBrief(template, roleSnapshot, System.currentTimeMillis(), reply.content,
+                            hasOmissions = reply.omittedPoints > 0)
+                        val next = store.saveBrief(documentId, brief)
+                        stored = next
+                        latest = next.saved.first { it.matchesVersion(template, roleSnapshot) }
                     }
                     PdfBriefResult.NotEnough -> message = R.string.chat_no_context
-                    is PdfBriefResult.Failed -> message = reply.error.pdfErrorMessage(brief = true)
+                    is PdfBriefResult.Failed -> {
+                        message = reply.error.pdfErrorMessage(brief = true)
+                        tokenUsage = reply.error.tokenUsage
+                        jsonDiagnostic = reply.error.jsonDiagnostic
+                    }
                 }
-            } catch (_: IOException) { message = R.string.pdf_brief_disk_error }
-            finally { if (isActive) sending = false }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: PdfBriefCapacityExceeded) { message = R.string.pdf_brief_capacity_error }
+            catch (_: IOException) { message = R.string.pdf_brief_disk_error }
+            catch (_: Exception) { message = R.string.pdf_ai_no_reply }
+            finally { sending = false }
         }
     }
 }

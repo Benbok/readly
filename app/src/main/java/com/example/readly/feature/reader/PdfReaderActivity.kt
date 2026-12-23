@@ -368,7 +368,8 @@ private fun PdfReader(
     val questionDocument = model.question.document
     val questionAvailable = questionDocument is PdfDocumentText.Ready || questionDocument == PdfDocumentText.TooLarge
     val briefsAvailable = questionAvailable || model.briefs.saved.isNotEmpty()
-    val anyOverlayOpen = sheet != null || searchOpen || (questionAvailable && questionOpen) || (briefsAvailable && briefsOpen)
+    val aiOpen = (questionAvailable && questionOpen) || (briefsAvailable && briefsOpen)
+    val anyOverlayOpen = sheet != null || searchOpen || aiOpen
     val activeOutlineIndex = remember(model.outline, pager.currentPage) {
         model.outline.indexOfLast { it.page <= pager.currentPage }
     }
@@ -433,7 +434,7 @@ private fun PdfReader(
         searchHits.indexOfFirst { it.page == pager.currentPage }
     }
 
-    Box(Modifier.fillMaxSize().background(scheme.background)) {
+    if (!aiOpen) Box(Modifier.fillMaxSize().background(scheme.background)) {
         HorizontalPager(
             state = pager,
             modifier = Modifier.fillMaxSize(),
@@ -613,8 +614,9 @@ private fun PdfReader(
     }
 
     if (briefsOpen && briefsAvailable) {
-        PdfBriefSheet(
+        PdfBriefScreen(
             controller = model.briefs,
+            documentTitle = document.title,
             document = questionDocument,
             onQuestion = { briefsOpen = false; questionOpen = true },
             onPage = { page ->
@@ -629,9 +631,15 @@ private fun PdfReader(
         )
     }
     if (questionOpen && questionAvailable) {
-        PdfQuestionSheet(
+        PdfQuestionScreen(
             controller = model.question,
+            documentTitle = document.title,
             role = model.briefs.role,
+            roleName = model.briefs.selectedRole?.title ?: stringResource(
+                if (model.briefs.role.isBlank()) R.string.pdf_brief_role_none else R.string.pdf_brief_role_local,
+            ),
+            roleReady = model.briefs.canGenerate && !model.briefs.busy && !model.briefs.sending,
+            roleError = model.briefs.loadError,
             onSettings = { context.startActivity(ProfileActivity.aiSettingsIntent(context)) },
             onDismiss = {
                 questionOpen = false
