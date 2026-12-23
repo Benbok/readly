@@ -7,6 +7,8 @@ import com.example.readly.domain.bookchat.PassageIndex
 import com.example.readly.domain.bookchat.ReadingCoverage
 import com.example.readly.domain.bookchat.ReadingScope
 import com.example.readly.domain.bookchat.TextRange
+import com.example.readly.domain.pdf.PdfDocumentText
+import com.example.readly.domain.pdf.PdfTextPage
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -110,6 +112,37 @@ class DeepSeekQuotesTest {
         assertTrue(messages.getJSONObject(0).getString("content").contains("fragment with id f0"))
         val sent = JSONObject(messages.getJSONObject(1).getString("content")).getJSONArray("fragments")
         assertEquals(texts, (0 until sent.length()).map { sent.getJSONObject(it).getString("text") })
+    }
+
+    @Test fun pdfSendsExactTextFromBeginningAndEndWithoutEpubRules() {
+        val pages = listOf(PdfTextPage(1, "Первое условие. " + "Текст ".repeat(2_000)), PdfTextPage(40, "Итоговое условие."))
+        val reply = """{"status":"found","answer":"Условия изменились.","citations":[{"fragmentId":"f0","quote":"Первое условие."},{"fragmentId":"f1","quote":"Итоговое условие."}]}"""
+        val connection = StubConnection(200, completion(reply))
+        var calls = 0
+        val client = DeepSeekClient { calls++; connection }
+        val result = client.askPdf("test-credential", "Что изменилось?", PdfDocumentText.Ready(40, pages))
+        assertTrue(result is BookQuoteResult.Found)
+        assertEquals(1, calls)
+        val messages = JSONObject(connection.body.toString("UTF-8")).getJSONArray("messages")
+        val rules = messages.getJSONObject(0).getString("content")
+        assertFalse(rules.contains("without spoilers"))
+        assertFalse(rules.contains("reader's selection"))
+        val payload = JSONObject(messages.getJSONObject(1).getString("content"))
+        assertEquals("Что изменилось?", payload.getString("question"))
+        assertEquals(40, payload.getInt("pageCount"))
+        val sent = payload.getJSONArray("fragments")
+        assertEquals(pages, (0 until sent.length()).map {
+            sent.getJSONObject(it).let { page -> PdfTextPage(page.getInt("page"), page.getString("text")) }
+        })
+    }
+
+    @Test fun oversizedPdfIsRejectedRatherThanTruncated() {
+        val client = DeepSeekClient { throw AssertionError("No network call expected") }
+        val document = PdfDocumentText.Ready(2, listOf(PdfTextPage(1, "First"), PdfTextPage(2, "x".repeat(1_500_000))))
+        assertEquals(
+            BookQuoteResult.Failed(DeepSeekCheck.Unavailable, QuoteReplyError.ContextTooLarge),
+            client.askPdf("test-credential", "Question?", document),
+        )
     }
 
     @Test fun oversizedSelectionContextIsNotSentOrTruncated() {

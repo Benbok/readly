@@ -352,9 +352,12 @@ private fun ColorScheme.toAmoledScheme(): ColorScheme = copy(
     surfaceContainerHighest = Color(0xFF262626),
 )
 
-/** Оверлеи затемнения и тёплого фильтра поверх страниц комикса. */
+/** Оверлеи затемнения и тёплого фильтра поверх страниц комикса и PDF. */
 val ComicDimOverlay = Color(0xFF000000)
 val ComicWarmFilter = Color(0xFFD99A4E)
+
+/** Медная заливка найденных совпадений поиска поверх страниц и сниппетов PDF. */
+val PdfSearchHighlight = Color(0xFFC27A4B)
 
 enum class ReaderPalette(
     val background: Color,

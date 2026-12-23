@@ -3,9 +3,13 @@
     <cloud-backup>
         <exclude domain="sharedpref" path="readly.xml" />
         <exclude domain="sharedpref" path="readly_manga.xml" />
+        <exclude domain="sharedpref" path="readlybot-links.xml" />
+        <exclude domain="sharedpref" path="readlybot-ui.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="readly.xml" />
         <exclude domain="sharedpref" path="readly_manga.xml" />
+        <exclude domain="sharedpref" path="readlybot-links.xml" />
+        <exclude domain="sharedpref" path="readlybot-ui.xml" />
     </device-transfer>
 </data-extraction-rules>

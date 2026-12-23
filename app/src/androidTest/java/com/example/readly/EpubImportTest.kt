@@ -11,6 +11,17 @@ import android.provider.MediaStore
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import android.app.Application
+import androidx.activity.compose.setContent
+import com.example.readly.feature.companion.CompanionScreen
+import com.example.readly.ui.theme.ReadlyTheme
+import com.example.readly.data.ai.DeepSeekKeyStore
+import com.example.readly.data.companion.CompanionAddress
+import com.example.readly.data.companion.CompanionConnection
+import com.example.readly.data.companion.CompanionItem
+import com.example.readly.data.companion.CompanionPage
+import com.example.readly.data.companion.CompanionUpload
+import com.example.readly.feature.companion.CompanionModel
 import com.example.readly.data.library.BookRepository
 import com.example.readly.data.library.DuplicateBookException
 import com.example.readly.data.library.ReadingMark
@@ -41,6 +52,170 @@ import java.util.zip.ZipOutputStream
 
 @RunWith(AndroidJUnit4::class)
 class EpubImportTest {
+    @Test
+    fun foregroundOnlyRefreshesMetadataAndManualImportsResolveLocalBooks(): Unit = runBlocking {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        val repo = BookRepository(app)
+        val session = DeepSeekKeyStore(app, "test-readlybot-session")
+        val links = app.getSharedPreferences("test-readlybot-links", Context.MODE_PRIVATE)
+        val first = CompanionItem(11, "First.epub", "epub", null, true)
+        val second = first.copy(id = 12, name = "Renamed.epub")
+        val bytes = java.io.ByteArrayOutputStream().also { ZipOutputStream(it).use(::writeBook) }.toByteArray()
+        val downloads = mutableListOf<Long>()
+        var requests = 0
+        var offline = false
+        var exports = 0
+        val files = object : CompanionConnection {
+            override suspend fun startPairing() = error("Unexpected pairing request")
+            override suspend fun exchange(pairing: com.example.readly.data.companion.Pairing) = error("Unexpected session exchange")
+            override suspend fun revoke(token: String) = error("Unexpected session revocation")
+            override suspend fun cover(token: String, itemId: Long) = error("Unexpected cover request")
+            override suspend fun catalog(token: String, before: Long?): CompanionPage {
+                requests++
+                if (offline) throw java.net.ConnectException()
+                return CompanionPage(listOf(second, first), null)
+            }
+            override suspend fun download(token: String, item: CompanionItem, file: File, progress: (Long, Long) -> Unit) {
+                downloads.add(item.id)
+                file.writeBytes(bytes)
+            }
+            override suspend fun upload(token: String, file: File, title: String, format: String, progress: (Long, Long) -> Unit): CompanionUpload {
+                assertEquals("epub", format)
+                assertTrue(file.readBytes().contentEquals(bytes))
+                progress(file.length(), file.length())
+                return CompanionUpload(second.id, created = ++exports == 1)
+            }
+        }
+        fun model() = CompanionModel(app, session, links, CompanionAddress("https://books.example.org", null), files)
+        suspend fun CompanionModel.act(action: CompanionModel.() -> Unit) = withContext(Dispatchers.Main) {
+            action()
+            withTimeout(10000) { while (busy) delay(10) }
+        }
+        val before = repo.books().map { it.id }.toSet()
+        var added: String? = null
+        try {
+            session.delete()
+            links.edit().clear().commit()
+            val bot = model()
+            bot.act { resumed() }
+            assertEquals(0, requests)
+            session.save("https://books.example.org|fixture_session_12345")
+            val paired = model()
+            paired.act { resumed() }
+            assertEquals(0, requests)
+            paired.act { open() }
+            assertEquals(1, requests)
+            assertTrue(paired.visible)
+            assertEquals(listOf(second, first), paired.items)
+            assertTrue(downloads.isEmpty())
+            assertEquals(before, repo.books().map { it.id }.toSet())
+            paired.act { download(second, repo) {} }
+            assertEquals(listOf(second.id), downloads)
+            val id = checkNotNull(paired.localId(second))
+            if (id !in before) added = id
+            assertNull(paired.localId(first))
+            paired.act { download(first, repo) {} }
+            assertEquals(id, paired.localId(first))
+            assertEquals(before + id, repo.books().map { it.id }.toSet())
+            val book = checkNotNull(repo.book(id))
+            paired.act { export(book, repo) }
+            assertEquals(R.string.companion_exported, paired.message)
+            paired.act { export(book, repo) }
+            assertEquals(R.string.companion_export_duplicate, paired.message)
+            assertEquals(2, exports)
+            assertEquals(before + id, repo.books().map { it.id }.toSet())
+            val restored = model()
+            restored.act { open() }
+            assertEquals(id, restored.localId(second))
+            offline = true
+            restored.act { refresh() }
+            assertEquals(R.string.companion_server_offline, restored.message)
+            assertEquals(paired.items, restored.items)
+            assertEquals(listOf(second.id, first.id), downloads)
+            repo.open(id).close()
+            val opened = kotlinx.coroutines.CompletableDeferred<String>()
+            val books = repo.books().associateBy { it.id }
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    activity.setContent {
+                        ReadlyTheme {
+                            CompanionScreen(restored, {}, { error("Unexpected download") }, books, export = {
+                                restored.export(it, repo)
+                            }) {
+                                opened.complete(it.id)
+                            }
+                        }
+                    }
+                }
+                val label = app.getString(R.string.companion_open_local)
+                awaitLabel(label)
+                delay(500)
+                clickLabel(label)
+                assertEquals(id, withTimeout(5000) { opened.await() })
+                val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+                fun screenshot(name: String) {
+                    val bitmap = checkNotNull(automation.takeScreenshot())
+                    File(app.cacheDir, name).outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+                    bitmap.recycle()
+                }
+                withContext(Dispatchers.Main) { offline = false }
+                restored.act { refresh() }
+                awaitLabel(app.getString(R.string.companion_export))
+                screenshot("readlybot-catalog.png")
+                clickLabel(app.getString(R.string.companion_export))
+                awaitLabel(app.getString(R.string.companion_export_picker_title))
+                awaitLabel(app.getString(R.string.companion_export_search))
+                screenshot("readlybot-export.png")
+                clickLabel(book.title)
+                awaitLabel(app.getString(R.string.companion_export_duplicate))
+                assertEquals(3, exports)
+            }
+        } finally {
+            added?.let { repo.deleteBook(it) }
+            session.delete()
+            links.edit().clear().commit()
+        }
+    }
+
+    @Test
+    fun downloadedEpubSharesValidationAndDeduplication(): Unit = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val repo = BookRepository(context)
+        val file = File.createTempFile("readlybot-instrumented-", ".pending", context.cacheDir)
+        var importedId: String? = null
+        try {
+            ZipOutputStream(file.outputStream()).use(::writeBook)
+            val book = try {
+                repo.importDownloadedFile(file, "Книга.epub").also { importedId = it.id }
+            } catch (duplicate: DuplicateBookException) {
+                duplicate.existing
+            }
+            try {
+                repo.importDownloadedFile(file, "Другой файл.epub")
+                error("Duplicate companion book added")
+            } catch (duplicate: DuplicateBookException) {
+                assertEquals(book.id, duplicate.existing.id)
+            }
+            file.writeText("Incomplete download")
+            val before = repo.books().map { it.id }.toSet()
+            try {
+                repo.importDownloadedFile(file, "Повреждённая книга.epub")
+                error("Invalid companion book added")
+            } catch (_: java.io.IOException) {
+                assertEquals(before, repo.books().map { it.id }.toSet())
+            }
+            val publication = BookRepository(context).open(book.id)
+            try {
+                assertTrue(publication.positions().isNotEmpty())
+            } finally {
+                publication.close()
+            }
+        } finally {
+            importedId?.let { repo.deleteBook(it) }
+            file.delete()
+        }
+    }
+
 
     @Test
     fun sameEpubWithDifferentNameIsRejectedAndConfirmedDeletionClearsLocalData(): Unit = runBlocking {
@@ -76,6 +251,9 @@ class EpubImportTest {
             history.writeText("{}")
 
             ActivityScenario.launch(MainActivity::class.java).use {
+                if (!context.getSharedPreferences("readlybot-ui", Context.MODE_PRIVATE).getBoolean("intro-seen", false)) {
+                    clickLabel(context.getString(R.string.companion_skip))
+                }
                 clickLabel("Действия с книгой «${book.title}»")
                 clickLabel("Удалить")
                 clickLabel("Отмена")
@@ -202,8 +380,9 @@ class EpubImportTest {
                 awaitNode("reader after dismissing the chat") { it.className?.toString() == "android.webkit.WebView" }
                 tapReaderCenter()
                 clickLabel("Настройки")
+                clickLabel("Чтение")
                 clickLabel("Книга")
-                clickLabel("По одному слову")
+                clickLabel(context.getString(R.string.mode_words_short))
                 awaitLabel("300 слов/мин")
                 InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
                 clickLabel("Начать")

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.example.readly.data.pdf.PdfBriefStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -29,12 +30,18 @@ import java.nio.file.Files
 import java.util.UUID
 import java.util.zip.ZipFile
 
-enum class BookFormat(val extension: String) { EPUB("epub"), CBR("cbr"), FB2("fb2"), CBZ("cbz") }
+enum class BookFormat(val extension: String) { EPUB("epub"), CBR("cbr"), FB2("fb2"), CBZ("cbz"), PDF("pdf") }
 
-internal enum class LibrarySection { BOOKS, COMICS, MANGA }
+internal enum class LibrarySection { BOOKS, COMICS_MANGA, READLYBOT }
 internal val BookFormat.isComic: Boolean get() = this == BookFormat.CBR || this == BookFormat.CBZ
 internal val BookFormat.section: LibrarySection
-    get() = if (isComic) LibrarySection.COMICS else LibrarySection.BOOKS
+    get() = if (isComic) LibrarySection.COMICS_MANGA else LibrarySection.BOOKS
+internal val LibrarySection.shelfScope: ShelfScope?
+    get() = when (this) {
+        LibrarySection.BOOKS -> ShelfScope.BOOKS
+        LibrarySection.COMICS_MANGA -> ShelfScope.COMICS_MANGA
+        LibrarySection.READLYBOT -> null
+    }
 
 data class Book(val id: String, val title: String, val author: String, val format: BookFormat = BookFormat.EPUB)
 
@@ -69,7 +76,8 @@ class BookRepository(context: Context) {
         LibraryEntry(
             book = book,
             lastRead = storage.getLong("lastRead:$id", 0L),
-            progress = comicProgress ?: saved?.let { it.locations.totalProgression ?: 0.0 },
+            progress = comicProgress ?: pdfPosition(id)?.let { (it + 1.0) / pdfPageCount(id).coerceAtLeast(1) }
+                ?: saved?.let { it.locations.totalProgression ?: 0.0 },
             favorite = storage.getBoolean("favorite:$id", false),
             completed = storage.getBoolean("completed:$id", false),
         )
@@ -96,10 +104,21 @@ class BookRepository(context: Context) {
         val json = JSONObject(data)
         val format = BookFormat.entries.firstOrNull { it.name == json.optString("format") } ?: BookFormat.EPUB
         if (!file(id, format).isFile) return null
-        return Book(id, json.getString("title"), json.getString("author"), format)
+        val title = storage.getString("displayTitle:$id", null) ?: json.getString("title")
+        return Book(id, title, json.getString("author"), format)
+    }
+
+    internal suspend fun renameBook(id: String, input: String): Boolean = withContext(Dispatchers.IO) {
+        val title = normalizedLibraryTitle(input) ?: return@withContext false
+        synchronized(bookDataLock) {
+            val book = book(id) ?: return@synchronized false
+            book.title == title || storage.edit().putString("displayTitle:$id", title).commit()
+        }
     }
 
     fun cover(id: String): File = File(folder, "$id.jpg")
+
+    internal fun originalFile(id: String): File? = book(id)?.let { file(it.id, it.format) }
 
     private fun file(id: String, format: BookFormat = BookFormat.EPUB) = File(folder, "$id.${format.extension}")
     private fun fb2Rendition(id: String) = File(folder, "$id-fb2.epub")
@@ -110,6 +129,45 @@ class BookRepository(context: Context) {
 
     internal fun comicPosition(id: String): Int = storage.getInt("comicPosition:$id", 0)
     internal fun hasComicPosition(id: String): Boolean = storage.contains("comicPosition:$id")
+
+    internal fun pdfPageCount(id: String): Int = storage.getString("book:$id", null)
+        ?.let { JSONObject(it) }?.takeIf { it.optString("format") == BookFormat.PDF.name }
+        ?.optInt("pageCount") ?: 0
+
+    internal fun pdfPosition(id: String): Int? = storage.getInt("pdfPosition:$id", -1).takeIf { it >= 0 }
+
+    internal fun savePdfPosition(id: String, page: Int) = synchronized(bookDataLock) {
+        val count = pdfPageCount(id)
+        if (page !in 0 until count) return@synchronized
+        val earlier = pdfPosition(id)?.let { it < page } == true
+        val edit = storage.edit().putInt("pdfPosition:$id", page)
+            .putLong("lastRead:$id", System.currentTimeMillis())
+        if (page == count - 1 && (earlier || !storage.contains("completed:$id"))) {
+            edit.putBoolean("completed:$id", true)
+        }
+        edit.apply()
+    }
+
+    internal suspend fun pdfPage(id: String, page: Int, target: Int): Bitmap = withContext(Dispatchers.IO) {
+        if (page !in 0 until pdfPageCount(id)) throw IOException()
+        renderPdfPage(app, file(id, BookFormat.PDF), page, target).bitmap
+    }
+
+    internal suspend fun pdfOutline(id: String): List<com.example.readly.domain.pdf.PdfOutlineItem> =
+        withContext(Dispatchers.IO) {
+            val count = pdfPageCount(id)
+            if (count <= 0) return@withContext emptyList()
+            readPdfOutline(app, file(id, BookFormat.PDF)).filter { it.page in 0 until count }
+        }
+
+    internal suspend fun pdfPageHighlights(
+        id: String,
+        page: Int,
+        terms: List<String>,
+    ): List<com.example.readly.domain.pdf.NormalizedPdfRect> = withContext(Dispatchers.IO) {
+        if (page !in 0 until pdfPageCount(id) || !supportsPdfTextSearch()) return@withContext emptyList()
+        pdfSearchBounds(app, file(id, BookFormat.PDF), page, terms)
+    }
 
     internal fun comicBookmarks(id: String): List<Int> {
         val entries = JSONArray(storage.getString("comicBookmarks:$id", "[]"))
@@ -213,10 +271,27 @@ class BookRepository(context: Context) {
     }
 
     suspend fun importBook(uri: Uri, declaredType: String? = null): Book = withContext(Dispatchers.IO) {
-        mutations.withLock { storeImport(uri, declaredType) }
+        mutations.withLock {
+            verifyReadableUri(uri)
+            val filename = app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                .orEmpty().ifBlank { uri.lastPathSegment?.substringAfterLast('/').orEmpty() }
+            storeImport(filename, declaredType, { app.contentResolver.getType(uri) }) {
+                app.contentResolver.openInputStream(uri) ?: throw IOException()
+            }
+        }
     }
 
-    private suspend fun storeImport(uri: Uri, declaredType: String?): Book {
+    internal suspend fun importDownloadedFile(file: File, filename: String): Book = withContext(Dispatchers.IO) {
+        mutations.withLock { storeImport(filename) { file.inputStream() } }
+    }
+
+    private suspend fun storeImport(
+        filename: String,
+        declaredType: String? = null,
+        resolverType: () -> String? = { null },
+        openInput: () -> java.io.InputStream,
+    ): Book {
         folder.mkdirs()
         val id = UUID.randomUUID().toString()
         val temp = File(folder, "$id.pending")
@@ -227,15 +302,11 @@ class BookRepository(context: Context) {
         var saved = false
         var format = BookFormat.EPUB
         try {
-            verifyReadableUri(uri)
-            val filename = app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { if (it.moveToFirst()) it.getString(0) else null }
-                .orEmpty().ifBlank { uri.lastPathSegment?.substringAfterLast('/').orEmpty() }
             val extension = filename.substringAfterLast('.', "")
             val namedFormat = BookFormat.entries.firstOrNull { it.extension.equals(extension, ignoreCase = true) }
             format = namedFormat ?: BookFormat.EPUB
             val name = filename.substringBeforeLast('.')
-            app.contentResolver.openInputStream(uri)?.use { input ->
+            openInput().use { input ->
                 temp.outputStream().use { output ->
                     if (format != BookFormat.FB2) input.copyTo(output) else {
                         val buffer = ByteArray(64 * 1024)
@@ -249,10 +320,10 @@ class BookRepository(context: Context) {
                         }
                     }
                 }
-            } ?: throw IOException()
+            }
             val size = temp.length()
             format = namedFormat ?: detectFormat(temp)
-                ?: formatForMime(app.contentResolver.getType(uri))
+                ?: formatForMime(resolverType())
                 ?: formatForMime(declaredType)
                 ?: BookFormat.EPUB
             if (format == BookFormat.FB2 && size > Fb2Epub.MAX_SOURCE_BYTES) {
@@ -267,6 +338,19 @@ class BookRepository(context: Context) {
             var comicInfo: ComicInfo? = null
             var comicChapters: List<ComicChapter> = emptyList()
             val imported = when (format) {
+                BookFormat.PDF -> {
+                    if (!temp.renameTo(control)) throw IOException()
+                    val first = renderPdfPage(app, control, 0, 576)
+                    pageCount = first.pageCount
+                    try {
+                        artwork.outputStream().use {
+                            if (!first.bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it)) throw IOException()
+                        }
+                    } finally {
+                        first.bitmap.recycle()
+                    }
+                    Book(id, name.ifBlank { app.getString(com.example.readly.R.string.pdf_untitled) }, "", format)
+                }
                 BookFormat.CBR, BookFormat.CBZ -> {
                     val unpacked = ComicArchive.unpack(temp, pages, artwork, format)
                     pageCount = unpacked.pageCount
@@ -301,6 +385,7 @@ class BookRepository(context: Context) {
             }
             val json = JSONObject().put("title", imported.title).put("author", imported.author)
                 .put("format", format.name)
+            if (format == BookFormat.PDF) json.put("pageCount", pageCount)
             if (format.isComic) {
                 json.put("pageCount", pageCount)
                 json.put("chapters", serializeChapters(comicChapters))
@@ -316,6 +401,7 @@ class BookRepository(context: Context) {
         } catch (error: IOException) {
             if (format.isComic) throw ComicImportException(error)
             if (format == BookFormat.FB2) throw Fb2ImportException(error)
+            if (format == BookFormat.PDF && error !is PdfLockedException) throw PdfImportException(error)
             throw error
         } finally {
             temp.delete()
@@ -350,12 +436,17 @@ class BookRepository(context: Context) {
         require(isBookId(id))
         mutations.withLock {
             synchronized(bookDataLock) {
-                if (storage.contains("book:$id") && !storage.edit()
+                if (storage.contains("book:$id")) {
+                    val editor = storage.edit()
                         .remove("book:$id").remove("position:$id").remove("marks:$id")
                         .remove("comicPosition:$id").remove("comicBookmarks:$id").remove("comicRtl:$id")
+                        .remove("pdfPosition:$id")
+                        .remove("displayTitle:$id")
                         .remove("lastRead:$id").remove("favorite:$id").remove("completed:$id")
-                        .putBoolean("deleted:$id", true).commit()
-                ) throw IOException()
+                        .putBoolean("deleted:$id", true)
+                    removeBookShelfAssignmentFromEditor(storage, editor, id)
+                    if (!editor.commit()) throw IOException()
+                }
                 !storage.getBoolean("deleted:$id", false) || cleanDeleted(id)
             }
         }
@@ -372,7 +463,8 @@ class BookRepository(context: Context) {
 
     private fun cleanDeleted(id: String): Boolean {
         val artifacts = BookFormat.entries.map { file(id, it) } +
-            listOf(fb2Rendition(id), cover(id), File(folder, "$id.pending")) + chatDerivedFiles(app, id)
+            listOf(fb2Rendition(id), cover(id), File(folder, "$id.pending")) + chatDerivedFiles(app, id) +
+            PdfBriefStore.files(app, id)
         return try {
             artifacts.forEach { Files.deleteIfExists(it.toPath()) }
             if (!comicFolder(id).deleteRecursively()) return false
@@ -393,7 +485,7 @@ class BookRepository(context: Context) {
         when (book.format) {
             BookFormat.EPUB -> openFile(file(id))
             BookFormat.FB2 -> openFile(fb2Rendition(id))
-            BookFormat.CBR, BookFormat.CBZ -> throw IOException()
+            BookFormat.CBR, BookFormat.CBZ, BookFormat.PDF -> throw IOException()
         }
     }
 
@@ -454,12 +546,19 @@ class BookRepository(context: Context) {
         storage.edit().putString("comicSettings", settings.toString()).apply()
     }
 
+    fun pdfSettings(): JSONObject = JSONObject(storage.getString("pdfSettings", "{}"))
+
+    fun savePdfSettings(settings: JSONObject) {
+        storage.edit().putString("pdfSettings", settings.toString()).apply()
+    }
+
     private companion object {
         val mutations = Mutex()
         fun detectFormat(source: File): BookFormat? {
             val header = ByteArray(minOf(source.length(), 4096L).toInt())
             DataInputStream(source.inputStream()).use { it.readFully(header) }
             val prefix = header.toString(Charsets.ISO_8859_1)
+            if (prefix.startsWith("%PDF-")) return BookFormat.PDF
             if (prefix.startsWith("Rar!\u001a\u0007\u0000") || prefix.startsWith("Rar!\u001a\u0007\u0001\u0000")) {
                 return BookFormat.CBR
             }
@@ -482,6 +581,7 @@ class BookRepository(context: Context) {
 
         fun formatForMime(mime: String?): BookFormat? = when (mime?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.ROOT)) {
             "application/epub+zip" -> BookFormat.EPUB
+            "application/pdf" -> BookFormat.PDF
             "application/vnd.comicbook+zip", "application/x-cbz", "application/cbz" -> BookFormat.CBZ
             "application/vnd.comicbook-rar", "application/x-cbr", "application/cbr", "application/vnd.rar",
             "application/x-rar-compressed", "application/x-rar", "application/rar" -> BookFormat.CBR

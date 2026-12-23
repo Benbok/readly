@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pdf_briefs_title">Разборы PDF</string>
+    <string name="pdf_brief_saved">Сохранённое</string>
+    <string name="pdf_brief_templates">Шаблоны</string>
+    <string name="pdf_brief_empty">Здесь будут готовые разборы. Выберите шаблон, чтобы создать первый.</string>
+    <string name="pdf_brief_role">Роль для этого PDF</string>
+    <string name="pdf_brief_role_default">Не задана</string>
+    <string name="pdf_brief_roles_scope">Выбор действует только для этого PDF. Сохранённые роли доступны и в других PDF.</string>
+    <string name="pdf_brief_role_none">Без роли</string>
+    <string name="pdf_brief_role_local">Роль только для этого PDF</string>
+    <string name="pdf_brief_role_new">Новая роль</string>
+    <string name="pdf_brief_role_edit">Изменить роль</string>
+    <string name="pdf_brief_role_name">Название роли</string>
+    <string name="pdf_brief_role_instruction">Инструкция для роли</string>
+    <string name="pdf_brief_role_selected">Выбрана для этого PDF</string>
+    <string name="pdf_brief_active_role">Роль: %1$s</string>
+    <string name="pdf_brief_edit">Изменить</string>
+    <string name="pdf_brief_role_hint">Например: редактор клинических рекомендаций для неонатолога. Роль задаёт стиль и аудиторию, а источником остаётся PDF.</string>
+    <string name="pdf_brief_new_template">Новый промпт</string>
+    <string name="pdf_brief_edit_template">Изменить промпт</string>
+    <string name="pdf_brief_title_input">Название промпта</string>
+    <string name="pdf_brief_prompt_input">Текст промпта</string>
+    <string name="pdf_brief_generate">Сгенерировать</string>
+    <string name="pdf_brief_update">Обновить разбор</string>
+
+    <string name="pdf_brief_free_question">Задать вопрос</string>
+    <string name="pdf_brief_send_note">В DeepSeek уйдут роль, шаблон и доступный текст всех страниц. Файл и изображения не отправляются.</string>
+    <string name="pdf_brief_visual_note">Графики, таблицы в изображениях и схемы сверяйте в оригинале: они могут не попасть в текстовый слой.</string>
+    <string name="pdf_brief_saved_note">Конспект ИИ по этой редакции PDF, не официальный текст. Сверяйте важные пункты по страницам оригинала.</string>
+    <string name="pdf_brief_old_settings">Создан с другой версией роли или шаблона.</string>
+    <string name="pdf_brief_limits">Ограничения разбора</string>
+    <string name="pdf_brief_disk_error">Не удалось прочитать или сохранить разборы и настройки PDF.</string>
+    <string name="pdf_brief_not_ready">Текст PDF ещё не подготовлен или недоступен.</string>
+    <string name="pdf_brief_invalid_sources">ИИ не подтвердил пункты цитатами из PDF. Новый разбор не сохранён.</string>
+    <string name="pdf_brief_clinical">Суть клинрека</string>
+    <string name="pdf_brief_clinical_prompt">Сделай краткий конспект для врача. Разделы: к кому применимо; главное для диагностики; тактика и наблюдение; исключения, меняющие решение. Указывай пороги только вместе с единицами и условиями. Отличай рекомендации от комментариев. Не добавляй уровень убедительности, если его нет у конкретной рекомендации.</string>
+    <string name="pdf_brief_diagnostics">Диагностика по шагам</string>
+    <string name="pdf_brief_diagnostics_prompt">Собери диагностические шаги из PDF для врача. Укажи контекст, что и зачем проверяется, когда обследование уточняется или меняется. Не достраивай последовательность, если документ её не задаёт. Отдельно отметь условия и исключения.</string>
+    <string name="pdf_brief_indications">Показания и ограничения</string>
+    <string name="pdf_brief_indications_prompt">Собери ключевые показания, противопоказания и ограничения из PDF. Сохраняй условия и группы пациентов. Отличай отсутствие данных от противопоказания. Не переноси выводы между группами и не восстанавливай значения по заголовкам графиков.</string>
+</resources>

@@ -35,6 +35,9 @@ DOMAIN_FILES = [
 ]
 PROJECT_SOURCES = [DOMAIN_DIR / name for name in DOMAIN_FILES] + [
     DOMAIN_DIR.parent / "infotheque" / "CardCandidate.kt",
+    DOMAIN_DIR.parent / "pdf" / "PdfDocumentText.kt",
+    DOMAIN_DIR.parent / "pdf" / "PdfBrief.kt",
+    CLIENT_FILE.with_name("PdfBriefReply.kt"),
     CLIENT_FILE, ADAPTER_FILE,
 ]
 MAIN_CLASS = "com.example.readly.spike.AdapterKt"

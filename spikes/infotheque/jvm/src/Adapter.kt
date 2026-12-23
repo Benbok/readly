@@ -321,11 +321,12 @@ private fun computedPayloadBytes(question: String, fragments: List<PreparedFragm
             String::class.java,
             Int::class.javaPrimitiveType,
             String::class.java,
+            Int::class.javaObjectType,
         )
         constructor.isAccessible = true
         val sent = ArrayList<Any>()
         fragments.forEachIndexed { index, fragment ->
-            sent.add(constructor.newInstance("f$index", index, fragment.text))
+            sent.add(constructor.newInstance("f$index", index, fragment.text, null))
         }
         val method = DeepSeekClient::class.java.getDeclaredMethod(
             "quotePayload",
@@ -333,10 +334,12 @@ private fun computedPayloadBytes(question: String, fragments: List<PreparedFragm
             List::class.java,
             AnswerMode::class.java,
             java.lang.Boolean.TYPE,
+            Int::class.javaObjectType,
+            String::class.java,
         )
         method.isAccessible = true
         // The pilot adds its own supplement to the baseline Selection payload.
-        val payload = method.invoke(DeepSeekClient(), question, sent, AnswerMode.Selection, false) as String
+        val payload = method.invoke(DeepSeekClient(), question, sent, AnswerMode.Selection, false, null, "") as String
         payload.toByteArray(Charsets.UTF_8).size
     } catch (_: Throwable) {
         null

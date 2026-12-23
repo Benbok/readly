@@ -64,6 +64,7 @@ internal fun MangaDetailSheet(
     onDismiss: () -> Unit,
     onOpenChapter: (MangaChapter) -> Unit,
     onToggleChapterCompleted: (MangaChapter, Boolean) -> Unit,
+    onRenameSeries: () -> Unit,
     onDeleteSeries: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -149,6 +150,9 @@ internal fun MangaDetailSheet(
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary,
                 )
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = onRenameSeries) { Text(stringResource(R.string.library_rename_action)) }
                 TextButton(onClick = onDeleteSeries) {
                     Text(stringResource(R.string.book_delete), color = MaterialTheme.colorScheme.error)
                 }

@@ -3,6 +3,8 @@ package com.example.readly.feature.library
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,8 +21,6 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -29,7 +29,6 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -40,27 +39,61 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import com.example.readly.LibraryViewModel
 import com.example.readly.R
 import com.example.readly.data.library.Book
-import com.example.readly.data.library.BookFormat
+import com.example.readly.data.library.CatalogItem
 import com.example.readly.data.library.LibraryEntry
 import com.example.readly.data.library.LibrarySection
 import com.example.readly.data.library.LibraryShelf
 import com.example.readly.data.library.LibraryStatus
+import com.example.readly.data.library.ShelfScope
+import com.example.readly.data.library.ShelfItemKey
 import com.example.readly.data.library.isComic
-import com.example.readly.data.library.searchLibrary
+import com.example.readly.data.library.searchCatalog
 import com.example.readly.data.library.section
-import com.example.readly.data.manga.MangaSeries
+import com.example.readly.data.library.selectItems
+import com.example.readly.data.library.shelfScope
 import com.example.readly.feature.manga.MangaDetailSheet
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private sealed interface LibraryDestination {
+    data object Root : LibraryDestination
+    data class SystemShelf(val shelf: LibraryShelf) : LibraryDestination
+    data object Unassigned : LibraryDestination
+    data class UserShelfView(val shelfId: String) : LibraryDestination
+
+    companion object {
+        fun encode(destination: LibraryDestination): String? = when (destination) {
+            Root -> null
+            is SystemShelf -> "sys:${destination.shelf.name}"
+            Unassigned -> "unassigned"
+            is UserShelfView -> "shelf:${destination.shelfId}"
+        }
+
+        fun decode(raw: String?): LibraryDestination = when {
+            raw == null -> Root
+            raw == "unassigned" -> Unassigned
+            raw.startsWith("sys:") -> LibraryShelf.entries.firstOrNull { it.name == raw.removePrefix("sys:") }
+                ?.let(::SystemShelf) ?: Root
+            raw.startsWith("shelf:") -> raw.removePrefix("shelf:").takeIf { it.isNotBlank() }
+                ?.let(::UserShelfView) ?: Root
+            else -> Root
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,44 +104,88 @@ internal fun LibraryScreen(
     openManga: (String, String) -> Unit,
     choose: () -> Unit,
     chooseFolder: () -> Unit,
+    companionContent: @Composable (Boolean) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val catalog = model.entries
     val mangaList = model.mangaSeries
+    val shelfState = model.shelfState
     val hasComics = catalog.any { it.book.format.isComic }
     val hasManga = mangaList.isNotEmpty()
-    val visibleSections = remember(hasComics, hasManga) {
+    val hasVisual = hasComics || hasManga
+    val visibleSections = remember(hasVisual) {
         buildList {
             add(LibrarySection.BOOKS)
-            if (hasComics) add(LibrarySection.COMICS)
-            if (hasManga) add(LibrarySection.MANGA)
+            if (hasVisual) add(LibrarySection.COMICS_MANGA)
+            add(LibrarySection.READLYBOT)
         }
     }
     val section = if (model.section in visibleSections) model.section else LibrarySection.BOOKS
-    val entries = remember(catalog, section) { catalog.filter { it.book.format.section == section } }
+    val bookItems = remember(catalog) {
+        catalog.filter { it.book.format.section == LibrarySection.BOOKS }.map(CatalogItem::BookItem)
+    }
+    val visualItems = remember(catalog, mangaList) {
+        buildList {
+            catalog.filter { it.book.format.section == LibrarySection.COMICS_MANGA }.forEach {
+                add(CatalogItem.BookItem(it))
+            }
+            mangaList.forEach { add(CatalogItem.MangaItem(it)) }
+        }
+    }
+    fun itemsFor(target: LibrarySection): List<CatalogItem> = when (target) {
+        LibrarySection.BOOKS -> bookItems
+        LibrarySection.COMICS_MANGA -> visualItems
+        LibrarySection.READLYBOT -> emptyList()
+    }
+    val activeItems = itemsFor(section)
+    val activeScope = section.shelfScope
     val showSections = visibleSections.size > 1
-    val allLabel = if (section == LibrarySection.COMICS) R.string.library_all_comics else R.string.library_all
+    val allLabel = if (section == LibrarySection.COMICS_MANGA) R.string.library_all_comics else R.string.library_all
     val importLabel = if (hasComics) R.string.comic_import else R.string.import_book
     val busy = model.busy
+
     var query by rememberSaveable { mutableStateOf("") }
-    var selectedShelf by rememberSaveable { mutableStateOf<LibraryShelf?>(null) }
+    var destinationKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val destination = LibraryDestination.decode(destinationKey)
+    val setDestination: (LibraryDestination) -> Unit = { destinationKey = LibraryDestination.encode(it) }
+
     var confirmationId by rememberSaveable { mutableStateOf<String?>(null) }
+    var renameItemKey by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteMangaId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedMangaId by rememberSaveable { mutableStateOf<String?>(null) }
     var importSheetOpen by rememberSaveable { mutableStateOf(false) }
+
+    var assignItemKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var createShelfScopeName by rememberSaveable { mutableStateOf<String?>(null) }
+    var createShelfAssignKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var renameShelfId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deleteShelfId by rememberSaveable { mutableStateOf<String?>(null) }
+    var addItemsShelfId by rememberSaveable { mutableStateOf<String?>(null) }
+    var shelfMenuOpen by remember { mutableStateOf(false) }
+
     val focus = LocalFocusManager.current
     val searching = query.isNotBlank()
     val clearSearch = { query = ""; focus.clearFocus() }
-    val goBack = { if (selectedShelf != null) selectedShelf = null else clearSearch() }
-    BackHandler(enabled = selectedShelf != null || searching, onBack = goBack)
+    val goBack = { if (destination != LibraryDestination.Root) setDestination(LibraryDestination.Root) else clearSearch() }
+    BackHandler(enabled = destination != LibraryDestination.Root || searching, onBack = goBack)
+
     val resources = LocalContext.current.resources
     val snackbars = remember { SnackbarHostState() }
     val state = rememberSaveableStateHolder()
     val scope = rememberCoroutineScope()
 
+    val openUserShelf = (destination as? LibraryDestination.UserShelfView)?.shelfId?.let(shelfState::shelfById)
+    LaunchedEffect(destination, openUserShelf, section) {
+        if (destination is LibraryDestination.UserShelfView && openUserShelf == null) {
+            setDestination(LibraryDestination.Root)
+        }
+        if (destination != LibraryDestination.Root && section == LibrarySection.READLYBOT) {
+            setDestination(LibraryDestination.Root)
+        }
+    }
     LaunchedEffect(model.importRevision) {
         if (model.importRevision > 0) {
-            selectedShelf = null
+            setDestination(LibraryDestination.Root)
             clearSearch()
         }
     }
@@ -121,6 +198,7 @@ internal fun LibraryScreen(
             }
         }
     }
+
     if (importSheetOpen) {
         ImportChoiceSheet(
             onDismiss = { importSheetOpen = false },
@@ -128,6 +206,140 @@ internal fun LibraryScreen(
             onChooseFolder = { importSheetOpen = false; chooseFolder() },
         )
     }
+
+    assignItemKey?.let { itemKey ->
+        val item = activeItems.firstOrNull { it.itemKey == itemKey }
+            ?: (bookItems + visualItems).firstOrNull { it.itemKey == itemKey }
+        if (item == null) {
+            assignItemKey = null
+        } else {
+            val scopeItems = if (item.scope == ShelfScope.BOOKS) bookItems else visualItems
+            val availableKeys = remember(scopeItems) { scopeItems.map { it.itemKey } }
+            val scopeShelves = remember(shelfState, item.scope) { shelfState.shelvesIn(item.scope) }
+            val counts = remember(scopeShelves, availableKeys, shelfState) {
+                scopeShelves.associate { it.id to shelfState.countOnShelf(it.id, availableKeys, item.scope) }
+            }
+            AssignShelfSheet(
+                itemTitle = item.title,
+                currentShelfId = shelfState.shelfFor(item.itemKey, item.scope)?.id,
+                shelves = scopeShelves,
+                shelfCounts = counts,
+                onDismiss = { assignItemKey = null },
+                onSelectShelf = { targetId ->
+                    assignItemKey = null
+                    model.assignToShelf(item.itemKey, item.scope, targetId)
+                },
+                onCreateAndAssign = {
+                    val key = item.itemKey
+                    val targetScope = item.scope
+                    assignItemKey = null
+                    createShelfAssignKey = key
+                    createShelfScopeName = targetScope.name
+                },
+            )
+        }
+    }
+
+    createShelfScopeName?.let { scopeName ->
+        val targetScope = ShelfScope.entries.firstOrNull { it.name == scopeName }
+        if (targetScope == null) {
+            createShelfScopeName = null
+            createShelfAssignKey = null
+        } else {
+            ShelfNameDialog(
+                scope = targetScope,
+                shelfState = shelfState,
+                isRename = false,
+                onDismiss = {
+                    createShelfScopeName = null
+                    createShelfAssignKey = null
+                },
+                onConfirm = { name ->
+                    val assignKey = createShelfAssignKey
+                    createShelfScopeName = null
+                    createShelfAssignKey = null
+                    model.createShelf(targetScope, name, assignItemKey = assignKey)
+                },
+            )
+        }
+    }
+
+    renameShelfId?.let { targetId ->
+        val targetShelf = shelfState.shelfById(targetId)
+        if (targetShelf == null) {
+            renameShelfId = null
+        } else {
+            ShelfNameDialog(
+                scope = targetShelf.scope,
+                shelfState = shelfState,
+                initialName = targetShelf.name,
+                excludeShelfId = targetShelf.id,
+                isRename = true,
+                onDismiss = { renameShelfId = null },
+                onConfirm = { newName ->
+                    renameShelfId = null
+                    model.renameShelf(targetShelf.id, newName)
+                },
+            )
+        }
+    }
+
+    deleteShelfId?.let { targetId ->
+        val targetShelf = shelfState.shelfById(targetId)
+        if (targetShelf == null) {
+            deleteShelfId = null
+        } else {
+            DeleteShelfDialog(
+                shelf = targetShelf,
+                onDismiss = { deleteShelfId = null },
+                onConfirm = {
+                    deleteShelfId = null
+                    if ((destination as? LibraryDestination.UserShelfView)?.shelfId == targetShelf.id) {
+                        setDestination(LibraryDestination.Root)
+                    }
+                    model.deleteShelf(targetShelf.id)
+                },
+            )
+        }
+    }
+
+    addItemsShelfId?.let { targetId ->
+        val targetShelf = shelfState.shelfById(targetId)
+        if (targetShelf == null) {
+            addItemsShelfId = null
+        } else {
+            val sectionList = if (targetShelf.scope == ShelfScope.BOOKS) bookItems else visualItems
+            AddItemsToShelfSheet(
+                targetShelf = targetShelf,
+                allSectionItems = sectionList,
+                shelfState = shelfState,
+                onDismiss = { addItemsShelfId = null },
+                onAddSelected = { keys ->
+                    addItemsShelfId = null
+                    model.assignItemsToShelf(keys, targetShelf.scope, targetShelf.id)
+                },
+            )
+        }
+    }
+
+    renameItemKey?.let { key ->
+        val item = (bookItems + visualItems).firstOrNull { it.itemKey == key }
+        if (item != null) {
+            RenameLibraryItemDialog(
+                itemKey = key,
+                title = item.title,
+                busy = busy,
+                onDismiss = { renameItemKey = null },
+                onSave = { title ->
+                    renameItemKey = null
+                    model.renameItem(item, title)
+                },
+            )
+        } else {
+            LaunchedEffect(key) { renameItemKey = null }
+        }
+    }
+
     mangaList.firstOrNull { it.id == selectedMangaId }?.let { series ->
         MangaDetailSheet(
             series = series,
@@ -139,6 +351,10 @@ internal fun LibraryScreen(
             },
             onToggleChapterCompleted = { chapter, completed ->
                 model.setMangaChapterCompleted(series.id, chapter.id, completed)
+            },
+            onRenameSeries = {
+                selectedMangaId = null
+                renameItemKey = ShelfItemKey.manga(series.id)
             },
             onDeleteSeries = {
                 selectedMangaId = null
@@ -173,50 +389,124 @@ internal fun LibraryScreen(
             },
         )
     }
-    val tile: @Composable (LibraryEntry, BookLayout, Modifier) -> Unit = { entry, layout, modifier ->
-        BookTile(
-            entry = entry,
-            layout = layout,
-            model = model,
-            modifier = modifier,
-            open = {
-                focus.clearFocus()
-                open(entry.book)
-            },
-            onMenu = { focus.clearFocus() },
-            delete = { confirmationId = entry.book.id },
-        )
+
+    val tile: @Composable (CatalogItem, BookLayout, Modifier, Boolean) -> Unit = { item, layout, modifier, inUserShelf ->
+        val currentShelf = shelfState.shelfFor(item.itemKey, item.scope)
+        when (item) {
+            is CatalogItem.BookItem -> BookTile(
+                entry = item.entry,
+                layout = layout,
+                model = model,
+                modifier = modifier,
+                currentShelfName = currentShelf?.name,
+                showRemoveFromShelf = inUserShelf,
+                open = {
+                    focus.clearFocus()
+                    open(item.entry.book)
+                },
+                onMenu = { focus.clearFocus() },
+                onAssignShelf = { assignItemKey = item.itemKey },
+                onRemoveFromShelf = { model.assignToShelf(item.itemKey, item.scope, null) },
+                onRename = { renameItemKey = item.itemKey },
+                delete = { confirmationId = item.entry.book.id },
+            )
+            is CatalogItem.MangaItem -> MangaTile(
+                item = item,
+                layout = layout,
+                model = model,
+                modifier = modifier,
+                currentShelfName = currentShelf?.name,
+                showRemoveFromShelf = inUserShelf,
+                open = {
+                    focus.clearFocus()
+                    selectedMangaId = item.series.id
+                },
+                onMenu = { focus.clearFocus() },
+                onAssignShelf = { assignItemKey = item.itemKey },
+                onRemoveFromShelf = { model.assignToShelf(item.itemKey, item.scope, null) },
+                onRename = { renameItemKey = item.itemKey },
+                delete = { deleteMangaId = item.series.id },
+            )
+        }
     }
-    val shelf = selectedShelf
+
+    val topBarTitle = when (destination) {
+        LibraryDestination.Root -> stringResource(R.string.library)
+        LibraryDestination.Unassigned -> stringResource(R.string.library_shelf_unassigned)
+        is LibraryDestination.SystemShelf -> stringResource(if (destination.shelf == LibraryShelf.ALL) allLabel else destination.shelf.label)
+        is LibraryDestination.UserShelfView -> openUserShelf?.name ?: stringResource(R.string.library)
+    }
+
     Scaffold(
         modifier = Modifier.imePadding(),
         containerColor = scheme.background,
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(if (shelf == LibraryShelf.ALL) allLabel else shelf?.label ?: R.string.library)) },
+                title = {
+                    Text(
+                        topBarTitle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
-                    if (shelf != null) {
+                    if (destination != LibraryDestination.Root) {
                         IconButton(onClick = goBack) {
                             Icon(painterResource(R.drawable.ic_arrow_back), stringResource(R.string.back))
                         }
                     }
                 },
                 actions = {
-                    if (shelf == null) {
-                        FilledTonalButton(
-                            onClick = onProfile,
-                            modifier = Modifier.padding(end = 12.dp).heightIn(min = 36.dp),
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = scheme.surfaceContainerHigh,
-                                contentColor = scheme.onSurface,
-                            ),
-                        ) {
-                            Text(
-                                stringResource(R.string.profile),
-                                style = MaterialTheme.typography.labelLarge,
-                            )
+                    when {
+                        destination == LibraryDestination.Root -> {
+                            FilledTonalButton(
+                                onClick = onProfile,
+                                modifier = Modifier.padding(end = 12.dp).heightIn(min = 36.dp),
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = scheme.surfaceContainerHigh,
+                                    contentColor = scheme.onSurface,
+                                ),
+                            ) {
+                                Text(
+                                    stringResource(R.string.profile),
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                            }
+                        }
+                        destination is LibraryDestination.UserShelfView && openUserShelf != null -> {
+                            TextButton(
+                                onClick = { addItemsShelfId = openUserShelf.id },
+                                enabled = !busy,
+                            ) {
+                                Icon(
+                                    painterResource(R.drawable.ic_plus),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.library_shelf_add_items))
+                            }
+                            Box {
+                                IconButton(onClick = { shelfMenuOpen = true }) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_book_more),
+                                        contentDescription = stringResource(R.string.library_shelf_actions, openUserShelf.name),
+                                        tint = scheme.onSurfaceVariant,
+                                    )
+                                }
+                                DropdownMenu(expanded = shelfMenuOpen, onDismissRequest = { shelfMenuOpen = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.library_shelf_rename)) },
+                                        onClick = { shelfMenuOpen = false; renameShelfId = openUserShelf.id },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.library_shelf_delete)) },
+                                        onClick = { shelfMenuOpen = false; deleteShelfId = openUserShelf.id },
+                                    )
+                                }
+                            }
                         }
                     }
                 },
@@ -225,8 +515,7 @@ internal fun LibraryScreen(
         },
         snackbarHost = { SnackbarHost(snackbars) },
         floatingActionButton = {
-            val activeNotEmpty = if (section == LibrarySection.MANGA) mangaList.isNotEmpty() else entries.isNotEmpty()
-            if (activeNotEmpty && !busy && !searching && shelf == null) {
+            if (section != LibrarySection.READLYBOT && activeItems.isNotEmpty() && !busy && !searching && destination == LibraryDestination.Root) {
                 ExtendedFloatingActionButton(
                     onClick = { importSheetOpen = true },
                     icon = { Icon(painterResource(R.drawable.ic_plus), contentDescription = null) },
@@ -258,9 +547,19 @@ internal fun LibraryScreen(
                         color = scheme.onSurfaceVariant,
                     )
                 }
-                val pageContent: @Composable (LibrarySection, List<LibraryEntry>) -> Unit = { pageSection, pageEntries ->
+
+                val pageContent: @Composable (LibrarySection, List<CatalogItem>) -> Unit = { pageSection, pageItems ->
+                    val pageScope = pageSection.shelfScope ?: ShelfScope.BOOKS
+                    val pageShelves = remember(shelfState, pageScope) { shelfState.shelvesIn(pageScope) }
+                    val pageKeys = remember(pageItems) { pageItems.map { it.itemKey } }
+                    val shelfCounts = remember(pageShelves, pageKeys, shelfState, pageScope) {
+                        pageShelves.associate { it.id to shelfState.countOnShelf(it.id, pageKeys, pageScope) }
+                    }
+                    val unassignedCount = remember(pageKeys, shelfState, pageScope) {
+                        shelfState.unassigned(pageKeys, pageScope).size
+                    }
                     Column(Modifier.fillMaxSize()) {
-                        if (pageEntries.isNotEmpty()) {
+                        if (pageItems.isNotEmpty()) {
                             LibrarySearchField(
                                 value = if (pageSection == section) query else "",
                                 placeholderRes = R.string.library_search,
@@ -273,17 +572,17 @@ internal fun LibraryScreen(
                             )
                         }
                         when {
-                            pageEntries.isEmpty() && !busy -> {
+                            pageItems.isEmpty() && !busy -> {
                                 val (title, hint) = when {
-                                    catalog.isEmpty() -> R.string.library_empty to R.string.library_hint
-                                    pageSection == LibrarySection.COMICS -> R.string.library_comics_empty to R.string.library_comics_hint
+                                    catalog.isEmpty() && mangaList.isEmpty() -> R.string.library_empty to R.string.library_hint
+                                    pageSection == LibrarySection.COMICS_MANGA -> R.string.library_comics_empty to R.string.library_comics_hint
                                     else -> R.string.library_books_empty to R.string.library_books_hint
                                 }
                                 LibraryMessage(title, hint) {
                                     FilledTonalButton(onClick = { importSheetOpen = true }) {
                                         Text(stringResource(importLabel))
                                     }
-                                    if (catalog.isEmpty()) {
+                                    if (catalog.isEmpty() && mangaList.isEmpty()) {
                                         TextButton(onClick = chooseFolder) {
                                             Text(stringResource(R.string.import_choice_folder))
                                         }
@@ -291,7 +590,7 @@ internal fun LibraryScreen(
                                 }
                             }
                             pageSection == section && searching -> {
-                                val results = remember(query, pageEntries) { pageEntries.searchLibrary(query) }
+                                val results = remember(query, pageItems) { pageItems.searchCatalog(query) }
                                 if (results.isEmpty()) {
                                     LibraryMessage(R.string.library_search_empty, R.string.library_search_empty_hint) {
                                         TextButton(onClick = clearSearch) { Text(stringResource(R.string.library_search_clear)) }
@@ -306,56 +605,99 @@ internal fun LibraryScreen(
                                                     .clip(MaterialTheme.shapes.large)
                                                     .background(scheme.surfaceContainerLow),
                                             ) {
-                                                results.forEachIndexed { index, entry ->
+                                                results.forEachIndexed { index, item ->
                                                     if (index > 0) {
                                                         HorizontalDivider(
                                                             Modifier.padding(start = 76.dp, end = 16.dp),
                                                             color = scheme.outlineVariant.copy(alpha = 0.55f),
                                                         )
                                                     }
-                                                    tile(entry, BookLayout.RESULT, Modifier.fillMaxWidth())
+                                                    tile(item, BookLayout.RESULT, Modifier.fillMaxWidth(), false)
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
-                            pageEntries.isNotEmpty() -> state.SaveableStateProvider("${pageSection.name}-shelves") {
-                                val shelves = remember(pageEntries) {
-                                    LibraryShelf.entries.filterNot { it == LibraryShelf.ALL }
-                                        .map { it to it.select(pageEntries) }
+                            pageItems.isNotEmpty() -> state.SaveableStateProvider("${pageSection.name}-shelves") {
+                                val readingItems = remember(pageItems) { LibraryShelf.READING.selectItems(pageItems) }
+                                val otherShelves = remember(pageItems) {
+                                    LibraryShelf.entries.asSequence()
+                                        .filterNot { it == LibraryShelf.ALL || it == LibraryShelf.READING }
+                                        .map { it to it.selectItems(pageItems) }
                                         .filter { it.second.isNotEmpty() }
+                                        .toList()
                                 }
-                                val pageAllLabel = if (pageSection == LibrarySection.COMICS) R.string.library_all_comics else R.string.library_all
+                                val pageAllLabel = if (pageSection == LibrarySection.COMICS_MANGA) {
+                                    R.string.library_all_comics
+                                } else {
+                                    R.string.library_all
+                                }
                                 LazyColumn(
                                     modifier = Modifier.padding(bottom = if (busy) 0.dp else 80.dp),
                                     contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
                                     verticalArrangement = Arrangement.spacedBy(24.dp),
                                 ) {
-                                    shelves.forEach { (shelfItem, books) ->
-                                        item(shelfItem.name) {
-                                            val hero = books.firstOrNull().takeIf { shelfItem == LibraryShelf.READING }
-                                            val row = if (hero != null) books.drop(1) else books
+                                    if (readingItems.isNotEmpty()) {
+                                        item(LibraryShelf.READING.name) {
+                                            val hero = readingItems.first()
+                                            val row = readingItems.drop(1)
                                             val rowWidth = coverWidth * row.size + 12.dp * (row.size - 1).coerceAtLeast(0)
                                             Column {
                                                 ShelfHeading(
-                                                    shelf = shelfItem,
-                                                    count = books.size,
+                                                    shelf = LibraryShelf.READING,
+                                                    count = readingItems.size,
                                                     gutter = gutter,
                                                     showAll = rowWidth > shelfWidth - gutter * 2,
-                                                ) { selectedShelf = shelfItem }
-                                                if (hero != null) {
-                                                    tile(hero, BookLayout.HERO, Modifier.padding(horizontal = gutter).fillMaxWidth())
-                                                    if (row.isNotEmpty()) Spacer(Modifier.height(16.dp))
-                                                }
+                                                ) { setDestination(LibraryDestination.SystemShelf(LibraryShelf.READING)) }
+                                                tile(hero, BookLayout.HERO, Modifier.padding(horizontal = gutter).fillMaxWidth(), false)
                                                 if (row.isNotEmpty()) {
+                                                    Spacer(Modifier.height(16.dp))
                                                     LazyRow(
                                                         contentPadding = PaddingValues(horizontal = gutter),
                                                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                                                     ) {
-                                                        items(row, key = { it.book.id }) {
-                                                            tile(it, BookLayout.COVER, Modifier.width(coverWidth))
+                                                        items(row, key = { it.itemKey }) {
+                                                            tile(it, BookLayout.COVER, Modifier.width(coverWidth), false)
                                                         }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    item("my-shelves") {
+                                        MyShelvesBlock(
+                                            scope = pageScope,
+                                            shelves = pageShelves,
+                                            shelfCounts = shelfCounts,
+                                            unassignedCount = unassignedCount,
+                                            modifier = Modifier.padding(horizontal = gutter),
+                                            onOpenShelf = { setDestination(LibraryDestination.UserShelfView(it.id)) },
+                                            onOpenUnassigned = { setDestination(LibraryDestination.Unassigned) },
+                                            onCreateShelf = {
+                                                createShelfAssignKey = null
+                                                createShelfScopeName = pageScope.name
+                                            },
+                                            onRenameShelf = { renameShelfId = it.id },
+                                            onDeleteShelf = { deleteShelfId = it.id },
+                                        )
+                                    }
+                                    otherShelves.forEach { (shelfItem, shelfItems) ->
+                                        item(shelfItem.name) {
+                                            val rowWidth = coverWidth * shelfItems.size + 12.dp * (shelfItems.size - 1).coerceAtLeast(0)
+                                            Column {
+                                                ShelfHeading(
+                                                    shelf = shelfItem,
+                                                    count = shelfItems.size,
+                                                    gutter = gutter,
+                                                    showAll = rowWidth > shelfWidth - gutter * 2,
+                                                ) { setDestination(LibraryDestination.SystemShelf(shelfItem)) }
+                                                LazyRow(
+                                                    contentPadding = PaddingValues(horizontal = gutter),
+                                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                                ) {
+                                                    items(shelfItems, key = { it.itemKey }) {
+                                                        tile(it, BookLayout.COVER, Modifier.width(coverWidth), false)
                                                     }
                                                 }
                                             }
@@ -364,9 +706,9 @@ internal fun LibraryScreen(
                                     item("catalog") {
                                         CatalogFooterRow(
                                             labelRes = pageAllLabel,
-                                            count = pageEntries.size,
+                                            count = pageItems.size,
                                             modifier = Modifier.padding(horizontal = gutter),
-                                            onClick = { selectedShelf = LibraryShelf.ALL },
+                                            onClick = { setDestination(LibraryDestination.SystemShelf(LibraryShelf.ALL)) },
                                         )
                                     }
                                 }
@@ -374,35 +716,70 @@ internal fun LibraryScreen(
                         }
                     }
                 }
-                when {
-                    shelf != null -> state.SaveableStateProvider("${section.name}-${shelf.name}") {
-                        val books = remember(shelf, entries) { shelf.select(entries) }
-                        if (books.isEmpty()) {
+
+                when (destination) {
+                    is LibraryDestination.SystemShelf -> state.SaveableStateProvider("${section.name}-${destination.shelf.name}") {
+                        val gridItems = remember(destination.shelf, activeItems) { destination.shelf.selectItems(activeItems) }
+                        if (gridItems.isEmpty()) {
                             LibraryMessage(R.string.library_shelf_empty)
                         } else {
-                            LazyVerticalGrid(
-                                columns = GridCells.Adaptive(112.dp),
-                                contentPadding = PaddingValues(start = gutter, end = gutter, top = 8.dp, bottom = 24.dp),
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(20.dp),
-                            ) {
-                                items(books, key = { it.book.id }) {
-                                    tile(it, BookLayout.COVER, Modifier.fillMaxWidth())
-                                }
-                            }
+                            CatalogGrid(gridItems, gutter, tile, inUserShelf = false)
                         }
                     }
-                    showSections -> {
+                    LibraryDestination.Unassigned -> state.SaveableStateProvider("${section.name}-unassigned") {
+                        val targetScope = activeScope ?: ShelfScope.BOOKS
+                        val gridItems = remember(activeItems, shelfState, targetScope) {
+                            val keys = shelfState.unassigned(activeItems.map { it.itemKey }, targetScope)
+                            activeItems.filter { it.itemKey in keys }
+                        }
+                        if (gridItems.isEmpty()) {
+                            LibraryMessage(R.string.library_shelf_unassigned_empty)
+                        } else {
+                            CatalogGrid(gridItems, gutter, tile, inUserShelf = false)
+                        }
+                    }
+                    is LibraryDestination.UserShelfView -> state.SaveableStateProvider("user-shelf-${destination.shelfId}") {
+                        val shelfObj = openUserShelf
+                        val gridItems = remember(shelfObj, activeItems, shelfState) {
+                            if (shelfObj == null) emptyList()
+                            else {
+                                val keys = shelfState.itemsOnShelf(shelfObj.id, activeItems.map { it.itemKey }, shelfObj.scope)
+                                activeItems.filter { it.itemKey in keys }
+                            }
+                        }
+                        if (shelfObj != null && gridItems.isEmpty()) {
+                            LibraryMessage(R.string.library_shelf_empty_items) {
+                                FilledTonalButton(onClick = { addItemsShelfId = shelfObj.id }) {
+                                    Text(stringResource(R.string.library_shelf_add_items))
+                                }
+                            }
+                        } else {
+                            CatalogGrid(gridItems, gutter, tile, inUserShelf = true)
+                        }
+                    }
+                    LibraryDestination.Root -> if (showSections) {
                         val activeIndex = visibleSections.indexOf(section).coerceAtLeast(0)
                         val pagerState = rememberPagerState(initialPage = activeIndex) { visibleSections.size }
+                        var tabScrollJob by remember { mutableStateOf<Job?>(null) }
+                        var pendingTabIndex by remember { mutableStateOf<Int?>(null) }
+                        val selectedIndex = (pendingTabIndex ?: pagerState.currentPage)
+                            .coerceIn(0, visibleSections.lastIndex)
+
                         LaunchedEffect(section, visibleSections) {
                             val targetIndex = visibleSections.indexOf(section).coerceAtLeast(0)
-                            if (pagerState.currentPage != targetIndex) {
-                                pagerState.animateScrollToPage(targetIndex)
+                            if (tabScrollJob == null && pagerState.targetPage != targetIndex) {
+                                val distance = abs(targetIndex - pagerState.currentPage)
+                                pagerState.animateScrollToPage(
+                                    page = targetIndex,
+                                    animationSpec = tween(
+                                        durationMillis = if (distance <= 1) 260 else 320,
+                                        easing = FastOutSlowInEasing,
+                                    ),
+                                )
                             }
                         }
                         LaunchedEffect(pagerState, visibleSections) {
-                            snapshotFlow { pagerState.settledPage }.collect { page ->
+                            snapshotFlow { pagerState.settledPage }.drop(1).collect { page ->
                                 val target = visibleSections.getOrNull(page) ?: return@collect
                                 if (model.section != target) {
                                     model.section = target
@@ -411,17 +788,69 @@ internal fun LibraryScreen(
                             }
                         }
                         PrimaryTabRow(
-                            selectedTabIndex = pagerState.currentPage.coerceIn(0, visibleSections.lastIndex),
+                            selectedTabIndex = selectedIndex,
                             containerColor = scheme.background,
+                            indicator = {
+                                TabRowDefaults.PrimaryIndicator(
+                                    modifier = Modifier.tabIndicatorLayout { measurable, constraints, tabPositions ->
+                                        if (tabPositions.isEmpty()) {
+                                            return@tabIndicatorLayout layout(0, 0) {}
+                                        }
+                                        val position = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                                            .coerceIn(0f, tabPositions.lastIndex.toFloat())
+                                        val fromIndex = floor(position).toInt().coerceIn(0, tabPositions.lastIndex)
+                                        val toIndex = ceil(position).toInt().coerceIn(0, tabPositions.lastIndex)
+                                        val fraction = position - fromIndex
+                                        val from = tabPositions[fromIndex]
+                                        val to = tabPositions[toIndex]
+                                        val fromWidth = from.contentWidth.coerceAtMost(from.width)
+                                        val toWidth = to.contentWidth.coerceAtMost(to.width)
+                                        val width = lerp(fromWidth, toWidth, fraction)
+                                        val fromLeft = from.left + (from.width - fromWidth) / 2
+                                        val toLeft = to.left + (to.width - toWidth) / 2
+                                        val offset = lerp(fromLeft, toLeft, fraction)
+                                        val widthPx = width.roundToPx()
+                                        val placeable = measurable.measure(
+                                            constraints.copy(minWidth = widthPx, maxWidth = widthPx),
+                                        )
+                                        layout(constraints.maxWidth, placeable.height) {
+                                            placeable.placeRelative(offset.roundToPx(), 0)
+                                        }
+                                    },
+                                    width = Dp.Unspecified,
+                                )
+                            },
                             divider = { HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.55f)) },
                         ) {
                             visibleSections.forEachIndexed { index, tab ->
                                 Tab(
-                                    selected = pagerState.currentPage == index,
+                                    selected = selectedIndex == index,
                                     onClick = {
-                                        if (pagerState.currentPage != index) {
-                                            clearSearch()
-                                            scope.launch { pagerState.animateScrollToPage(index) }
+                                        if (pagerState.targetPage != index || pendingTabIndex != index) {
+                                            if (pagerState.currentPage == index && pagerState.currentPageOffsetFraction == 0f) {
+                                                return@Tab
+                                            }
+                                            val distance = abs(index - pagerState.currentPage)
+                                            val duration = if (distance <= 1) 260 else 320
+                                            pendingTabIndex = index
+                                            tabScrollJob?.cancel()
+                                            tabScrollJob = scope.launch {
+                                                val currentJob = coroutineContext[Job]
+                                                try {
+                                                    pagerState.animateScrollToPage(
+                                                        page = index,
+                                                        animationSpec = tween(
+                                                            durationMillis = duration,
+                                                            easing = FastOutSlowInEasing,
+                                                        ),
+                                                    )
+                                                } finally {
+                                                    if (tabScrollJob === currentJob) {
+                                                        pendingTabIndex = null
+                                                        tabScrollJob = null
+                                                    }
+                                                }
+                                            }
                                         }
                                     },
                                     text = {
@@ -429,10 +858,14 @@ internal fun LibraryScreen(
                                             stringResource(
                                                 when (tab) {
                                                     LibrarySection.BOOKS -> R.string.library_books
-                                                    LibrarySection.COMICS -> R.string.library_comics
-                                                    LibrarySection.MANGA -> R.string.library_manga
+                                                    LibrarySection.COMICS_MANGA -> R.string.library_comics
+                                                    LibrarySection.READLYBOT -> R.string.companion_catalog
                                                 },
                                             ),
+                                            textAlign = TextAlign.Center,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     },
                                 )
@@ -441,32 +874,24 @@ internal fun LibraryScreen(
                         HorizontalPager(
                             state = pagerState,
                             modifier = Modifier.fillMaxSize(),
-                            beyondViewportPageCount = 1,
+                            beyondViewportPageCount = (visibleSections.size - 1).coerceAtLeast(1),
                         ) { page ->
-                            val pageSection = visibleSections.getOrNull(page) ?: LibrarySection.BOOKS
-                            if (pageSection == LibrarySection.MANGA) {
-                                MangaSectionContent(
-                                    seriesList = mangaList,
-                                    model = model,
-                                    query = if (pageSection == section) query else "",
-                                    onQueryChange = { if (pageSection == section) query = it },
-                                    onClearQuery = clearSearch,
-                                    gutter = gutter,
-                                    busy = busy,
-                                    onOpen = {
-                                        focus.clearFocus()
-                                        selectedMangaId = it.id
-                                    },
-                                    onDelete = { deleteMangaId = it.id },
-                                    onImportFolder = chooseFolder,
-                                )
-                            } else {
-                                val pageEntries = remember(catalog, pageSection) { catalog.filter { it.book.format.section == pageSection } }
-                                pageContent(pageSection, pageEntries)
+                            when (val pageSection = visibleSections.getOrNull(page) ?: LibrarySection.BOOKS) {
+                                LibrarySection.READLYBOT -> {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                        state.SaveableStateProvider("readlybot-catalog") {
+                                            companionContent(section == LibrarySection.READLYBOT)
+                                        }
+                                    }
+                                }
+                                LibrarySection.BOOKS, LibrarySection.COMICS_MANGA -> {
+                                    pageContent(pageSection, itemsFor(pageSection))
+                                }
                             }
                         }
+                    } else {
+                        pageContent(section, activeItems)
                     }
-                    else -> pageContent(section, entries)
                 }
             }
         }
@@ -474,58 +899,22 @@ internal fun LibraryScreen(
 }
 
 @Composable
-private fun LibrarySearchField(
-    value: String,
-    placeholderRes: Int,
-    onValueChange: (String) -> Unit,
-    onClear: () -> Unit,
-    onSearch: () -> Unit,
-    modifier: Modifier = Modifier,
+private fun CatalogGrid(
+    items: List<CatalogItem>,
+    gutter: Dp,
+    tile: @Composable (CatalogItem, BookLayout, Modifier, Boolean) -> Unit,
+    inUserShelf: Boolean,
 ) {
-    val scheme = MaterialTheme.colorScheme
-    TextField(
-        value = value,
-        onValueChange = onValueChange,
-        placeholder = {
-            Text(
-                stringResource(placeholderRes),
-                color = scheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        },
-        modifier = modifier,
-        shape = MaterialTheme.shapes.extraLarge,
-        singleLine = true,
-        leadingIcon = {
-            Icon(
-                painterResource(R.drawable.ic_search),
-                contentDescription = null,
-                tint = scheme.onSurfaceVariant,
-            )
-        },
-        trailingIcon = {
-            if (value.isNotEmpty()) {
-                IconButton(onClick = onClear) {
-                    Icon(
-                        painterResource(R.drawable.ic_close),
-                        stringResource(R.string.library_search_clear),
-                        tint = scheme.onSurfaceVariant,
-                    )
-                }
-            }
-        },
-        colors = TextFieldDefaults.colors(
-            focusedContainerColor = scheme.surfaceContainerHigh,
-            unfocusedContainerColor = scheme.surfaceContainerHigh,
-            disabledContainerColor = scheme.surfaceContainerHigh,
-            focusedIndicatorColor = Color.Transparent,
-            unfocusedIndicatorColor = Color.Transparent,
-            disabledIndicatorColor = Color.Transparent,
-        ),
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        keyboardActions = KeyboardActions(onSearch = { onSearch() }),
-    )
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(112.dp),
+        contentPadding = PaddingValues(start = gutter, end = gutter, top = 8.dp, bottom = 24.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        items(items, key = { it.itemKey }) { item ->
+            tile(item, BookLayout.COVER, Modifier.fillMaxWidth(), inUserShelf)
+        }
+    }
 }
 
 private val LibraryShelf.label: Int
@@ -639,11 +1028,16 @@ private enum class BookLayout { HERO, COVER, RESULT }
 @Composable
 private fun BookTile(
     entry: LibraryEntry,
+    onRename: () -> Unit,
     layout: BookLayout,
     model: LibraryViewModel,
     modifier: Modifier,
+    currentShelfName: String?,
+    showRemoveFromShelf: Boolean,
     open: () -> Unit,
     onMenu: () -> Unit,
+    onAssignShelf: () -> Unit,
+    onRemoveFromShelf: () -> Unit,
     delete: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -661,6 +1055,23 @@ private fun BookTile(
     val dropdownMenu: @Composable () -> Unit = {
         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
             DropdownMenuItem(
+                text = {
+                    Text(
+                        if (currentShelfName != null) stringResource(R.string.library_shelf_assign_current, currentShelfName)
+                        else stringResource(R.string.library_shelf_assign),
+                    )
+                },
+                onClick = { menuOpen = false; onAssignShelf() },
+                enabled = !busy,
+            )
+            if (showRemoveFromShelf) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.library_shelf_remove_item)) },
+                    onClick = { menuOpen = false; onRemoveFromShelf() },
+                    enabled = !busy,
+                )
+            }
+            DropdownMenuItem(
                 text = { Text(stringResource(if (entry.favorite) R.string.library_favorite_remove else R.string.library_favorite_add)) },
                 onClick = { menuOpen = false; model.setFavorite(entry) },
                 enabled = !busy,
@@ -669,6 +1080,11 @@ private fun BookTile(
                 text = { Text(stringResource(if (entry.completed) R.string.library_uncomplete else R.string.library_complete)) },
                 onClick = { menuOpen = false; model.setCompleted(entry) },
                 enabled = !busy,
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.library_rename_action)) },
+                enabled = !busy,
+                onClick = { menuOpen = false; onRename() },
             )
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.book_delete)) },
@@ -680,11 +1096,7 @@ private fun BookTile(
     val plainMenuButton: @Composable () -> Unit = {
         Box {
             IconButton(onClick = showMenu, enabled = !busy) {
-                Icon(
-                    painterResource(R.drawable.ic_book_more),
-                    actionsLabel,
-                    tint = scheme.onSurfaceVariant,
-                )
+                Icon(painterResource(R.drawable.ic_book_more), actionsLabel, tint = scheme.onSurfaceVariant)
             }
             dropdownMenu()
         }
@@ -692,20 +1104,7 @@ private fun BookTile(
     val coverMenuButton: @Composable () -> Unit = {
         Box(contentAlignment = Alignment.Center) {
             IconButton(onClick = showMenu, enabled = !busy) {
-                Box(
-                    Modifier.size(28.dp)
-                        .clip(CircleShape)
-                        .background(scheme.surface.copy(alpha = 0.84f))
-                        .border(1.dp, scheme.outlineVariant.copy(alpha = 0.45f), CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        painterResource(R.drawable.ic_book_more),
-                        actionsLabel,
-                        modifier = Modifier.size(18.dp),
-                        tint = scheme.onSurface,
-                    )
-                }
+                CoverMorePill(actionsLabel)
             }
             dropdownMenu()
         }
@@ -729,7 +1128,7 @@ private fun BookTile(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    FormatBadge(book.format)
+                    FormatBadge(book.format.extension.uppercase())
                     if (entry.favorite) {
                         Icon(
                             painterResource(R.drawable.ic_reader_bookmark),
@@ -740,7 +1139,7 @@ private fun BookTile(
                     }
                     Spacer(Modifier.weight(1f))
                 }
-                BookText(entry, showStatus = true, showFavoriteDot = false, showFormat = false)
+                BookText(entry, showStatus = true, showFavoriteDot = false, showFormat = false, shelfName = null)
                 if (readingProgress != null) {
                     ThinProgressBar(progress = readingProgress, height = 4.dp)
                 }
@@ -758,7 +1157,7 @@ private fun BookTile(
         ) {
             cover(Modifier.width(48.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                BookText(entry, showStatus = true, showFavoriteDot = true, showFormat = true)
+                BookText(entry, showStatus = true, showFavoriteDot = true, showFormat = true, shelfName = currentShelfName)
             }
             plainMenuButton()
         }
@@ -774,8 +1173,190 @@ private fun BookTile(
             } else {
                 Spacer(Modifier.height(8.dp))
             }
-            BookText(entry, showStatus = false, showFavoriteDot = true, showFormat = false)
+            BookText(entry, showStatus = false, showFavoriteDot = true, showFormat = false, shelfName = null)
         }
+    }
+}
+
+@Composable
+private fun MangaTile(
+    item: CatalogItem.MangaItem,
+    onRename: () -> Unit,
+    layout: BookLayout,
+    model: LibraryViewModel,
+    modifier: Modifier,
+    currentShelfName: String?,
+    showRemoveFromShelf: Boolean,
+    open: () -> Unit,
+    onMenu: () -> Unit,
+    onAssignShelf: () -> Unit,
+    onRemoveFromShelf: () -> Unit,
+    delete: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val series = item.series
+    val busy = model.busy
+    var menuOpen by remember(series.id) { mutableStateOf(false) }
+    val actionsLabel = stringResource(R.string.manga_actions, series.title)
+    val showMenu = { onMenu(); menuOpen = true }
+    val click = Modifier.combinedClickable(
+        enabled = !busy,
+        onClick = open,
+        onLongClickLabel = actionsLabel,
+        onLongClick = showMenu,
+    )
+    val coverFile = remember(series.id) { model.mangaRepository.coverFile(series.id) }
+    val bitmap by produceState<Bitmap?>(null, coverFile.path) {
+        value = withContext(Dispatchers.IO) {
+            if (coverFile.isFile) BitmapFactory.decodeFile(coverFile.path) else null
+        }
+    }
+    val statusText = when {
+        item.allCompleted -> stringResource(R.string.library_status_completed)
+        item.completedCount > 0 -> stringResource(R.string.manga_chapter_progress, item.completedCount, series.chapterCount)
+        else -> stringResource(R.string.manga_chapter_count, series.chapterCount)
+    }
+    val statusColor = if (item.status == LibraryStatus.READING) scheme.primary else scheme.onSurfaceVariant
+
+    val dropdownMenu: @Composable () -> Unit = {
+        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        if (currentShelfName != null) stringResource(R.string.library_shelf_assign_current, currentShelfName)
+                        else stringResource(R.string.library_shelf_assign),
+                    )
+                },
+                onClick = { menuOpen = false; onAssignShelf() },
+                enabled = !busy,
+            )
+            if (showRemoveFromShelf) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.library_shelf_remove_item)) },
+                    onClick = { menuOpen = false; onRemoveFromShelf() },
+                    enabled = !busy,
+                )
+            }
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.library_rename_action)) },
+                enabled = !busy,
+                onClick = { menuOpen = false; onRename() },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.book_delete)) },
+                enabled = !busy,
+                onClick = { menuOpen = false; delete() },
+            )
+        }
+    }
+    val plainMenuButton: @Composable () -> Unit = {
+        Box {
+            IconButton(onClick = showMenu, enabled = !busy) {
+                Icon(painterResource(R.drawable.ic_book_more), actionsLabel, tint = scheme.onSurfaceVariant)
+            }
+            dropdownMenu()
+        }
+    }
+    val coverMenuButton: @Composable () -> Unit = {
+        Box(contentAlignment = Alignment.Center) {
+            IconButton(onClick = showMenu, enabled = !busy) {
+                CoverMorePill(actionsLabel)
+            }
+            dropdownMenu()
+        }
+    }
+
+    when (layout) {
+        BookLayout.HERO -> Row(
+            modifier.clip(MaterialTheme.shapes.large)
+                .background(scheme.surfaceContainerLow)
+                .then(click)
+                .padding(start = 14.dp, top = 14.dp, bottom = 14.dp, end = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CoverFrame(bitmap = bitmap, modifier = Modifier.width(92.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FormatBadge(stringResource(R.string.library_manga))
+                Text(
+                    series.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = scheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(statusText, style = MaterialTheme.typography.bodySmall, color = statusColor)
+                item.progress?.let { ThinProgressBar(progress = it, height = 4.dp) }
+                Spacer(Modifier.height(2.dp))
+                Button(onClick = open, enabled = !busy) {
+                    Text(stringResource(R.string.library_resume))
+                }
+            }
+            Box(Modifier.align(Alignment.Top)) { plainMenuButton() }
+        }
+        BookLayout.RESULT -> Row(
+            modifier.then(click).padding(start = 16.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CoverFrame(bitmap = bitmap, modifier = Modifier.width(48.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    series.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = scheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val details = listOfNotNull(
+                    statusText,
+                    stringResource(R.string.library_manga),
+                    currentShelfName,
+                ).joinToString(" · ")
+                Text(details, style = MaterialTheme.typography.bodySmall, color = statusColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            plainMenuButton()
+        }
+        BookLayout.COVER -> Column(modifier.then(click)) {
+            Box {
+                CoverFrame(bitmap = bitmap, modifier = Modifier.fillMaxWidth())
+                Box(Modifier.align(Alignment.TopEnd)) { coverMenuButton() }
+            }
+            if (item.progress != null) {
+                Spacer(Modifier.height(6.dp))
+                ThinProgressBar(progress = item.progress!!, height = 3.dp)
+                Spacer(Modifier.height(6.dp))
+            } else {
+                Spacer(Modifier.height(8.dp))
+            }
+            Text(
+                series.title,
+                style = MaterialTheme.typography.titleMedium,
+                color = scheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(statusText, style = MaterialTheme.typography.bodySmall, color = statusColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun CoverMorePill(actionsLabel: String) {
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        Modifier.size(28.dp)
+            .clip(CircleShape)
+            .background(scheme.surface.copy(alpha = 0.84f))
+            .border(1.dp, scheme.outlineVariant.copy(alpha = 0.45f), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painterResource(R.drawable.ic_book_more),
+            actionsLabel,
+            modifier = Modifier.size(18.dp),
+            tint = scheme.onSurface,
+        )
     }
 }
 
@@ -798,7 +1379,7 @@ private fun ThinProgressBar(progress: Float, height: Dp) {
 }
 
 @Composable
-private fun FormatBadge(format: BookFormat) {
+private fun FormatBadge(label: String) {
     val scheme = MaterialTheme.colorScheme
     Box(
         Modifier.clip(MaterialTheme.shapes.extraSmall)
@@ -806,7 +1387,7 @@ private fun FormatBadge(format: BookFormat) {
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
         Text(
-            format.extension.uppercase(),
+            label,
             style = MaterialTheme.typography.labelMedium,
             color = scheme.onSurfaceVariant,
             maxLines = 1,
@@ -858,6 +1439,7 @@ private fun BookText(
     showStatus: Boolean,
     showFavoriteDot: Boolean,
     showFormat: Boolean,
+    shelfName: String?,
 ) {
     val scheme = MaterialTheme.colorScheme
     val book = entry.book
@@ -879,7 +1461,7 @@ private fun BookText(
     }
     val shouldShowStatus = showStatus || entry.status == LibraryStatus.READING
     val shouldShowFavorite = showFavoriteDot && entry.favorite
-    if (shouldShowStatus || shouldShowFavorite || showFormat) {
+    if (shouldShowStatus || shouldShowFavorite || showFormat || shelfName != null) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -906,6 +1488,15 @@ private fun BookText(
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
+                )
+            }
+            if (shelfName != null) {
+                Text(
+                    shelfName,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             if (shouldShowFavorite) {
@@ -935,9 +1526,7 @@ private fun ImportChoiceSheet(
         containerColor = scheme.surfaceContainerLow,
         contentColor = scheme.onSurface,
     ) {
-        Column(
-            Modifier.fillMaxWidth().padding(bottom = 24.dp),
-        ) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
             Text(
                 stringResource(R.string.import_choice_title),
                 Modifier.padding(horizontal = 20.dp).padding(bottom = 12.dp),
@@ -989,153 +1578,12 @@ private fun ImportChoiceRow(icon: Int, title: Int, hint: Int, onClick: () -> Uni
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(stringResource(title), style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
-            Text(
-                stringResource(hint),
-                style = MaterialTheme.typography.bodyMedium,
-                color = scheme.onSurfaceVariant,
-            )
+            Text(stringResource(hint), style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
         }
         Icon(
             painterResource(R.drawable.ic_profile_chevron),
             contentDescription = null,
             tint = scheme.onSurfaceVariant,
         )
-    }
-}
-
-@Composable
-private fun MangaSectionContent(
-    seriesList: List<MangaSeries>,
-    model: LibraryViewModel,
-    query: String,
-    onQueryChange: (String) -> Unit,
-    onClearQuery: () -> Unit,
-    gutter: Dp,
-    busy: Boolean,
-    onOpen: (MangaSeries) -> Unit,
-    onDelete: (MangaSeries) -> Unit,
-    onImportFolder: () -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val focus = LocalFocusManager.current
-    if (seriesList.isEmpty() && !busy) {
-        LibraryMessage(R.string.library_manga_empty, R.string.library_manga_hint) {
-            FilledTonalButton(onClick = onImportFolder) {
-                Text(stringResource(R.string.import_choice_folder))
-            }
-        }
-        return
-    }
-    val filtered = remember(seriesList, query) {
-        val needle = query.trim().lowercase().replace('ё', 'е')
-        if (needle.isEmpty()) seriesList
-        else seriesList.filter { it.title.lowercase().replace('ё', 'е').contains(needle) }
-    }
-    Column(Modifier.fillMaxSize()) {
-        LibrarySearchField(
-            value = query,
-            placeholderRes = R.string.library_manga_search,
-            onValueChange = onQueryChange,
-            onClear = onClearQuery,
-            onSearch = { focus.clearFocus() },
-            modifier = Modifier.fillMaxWidth()
-                .padding(horizontal = gutter)
-                .padding(top = 12.dp, bottom = 12.dp),
-        )
-        if (filtered.isEmpty()) {
-            LibraryMessage(R.string.library_search_empty, R.string.library_search_empty_hint) {
-                TextButton(onClick = onClearQuery) { Text(stringResource(R.string.library_search_clear)) }
-            }
-            return@Column
-        }
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(112.dp),
-            contentPadding = PaddingValues(
-                start = gutter,
-                end = gutter,
-                top = 4.dp,
-                bottom = if (busy) 24.dp else 96.dp,
-            ),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
-        ) {
-            items(filtered, key = { it.id }) { series ->
-                var menuOpen by remember(series.id) { mutableStateOf(false) }
-                val coverFile = remember(series.id) { model.mangaRepository.coverFile(series.id) }
-                val bitmap by produceState<Bitmap?>(null, coverFile.path) {
-                    value = withContext(Dispatchers.IO) {
-                        if (coverFile.isFile) BitmapFactory.decodeFile(coverFile.path) else null
-                    }
-                }
-                val actionsLabel = stringResource(R.string.manga_actions, series.title)
-                val completedCount = series.completedChapterIds.size
-                val started = completedCount > 0 || series.lastChapterId != null || series.chapterPositions.isNotEmpty()
-                val progressFraction = if (series.chapterCount > 0 && started) {
-                    (completedCount.toFloat() / series.chapterCount.toFloat()).coerceIn(0f, 1f)
-                } else null
-                val allCompleted = series.chapterCount > 0 && completedCount >= series.chapterCount
-                Column(
-                    Modifier.fillMaxWidth()
-                        .combinedClickable(
-                            enabled = !busy,
-                            onClick = { onOpen(series) },
-                            onLongClickLabel = actionsLabel,
-                            onLongClick = { menuOpen = true },
-                        ),
-                ) {
-                    Box {
-                        CoverFrame(bitmap = bitmap, modifier = Modifier.fillMaxWidth())
-                        Box(Modifier.align(Alignment.TopEnd)) {
-                            IconButton(onClick = { menuOpen = true }, enabled = !busy) {
-                                Box(
-                                    Modifier.size(28.dp)
-                                        .clip(CircleShape)
-                                        .background(scheme.surface.copy(alpha = 0.84f))
-                                        .border(1.dp, scheme.outlineVariant.copy(alpha = 0.45f), CircleShape),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_book_more),
-                                        actionsLabel,
-                                        modifier = Modifier.size(18.dp),
-                                        tint = scheme.onSurface,
-                                    )
-                                }
-                            }
-                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.book_delete)) },
-                                    enabled = !busy,
-                                    onClick = { menuOpen = false; onDelete(series) },
-                                )
-                            }
-                        }
-                    }
-                    if (progressFraction != null && !allCompleted) {
-                        Spacer(Modifier.height(6.dp))
-                        ThinProgressBar(progress = progressFraction, height = 3.dp)
-                        Spacer(Modifier.height(6.dp))
-                    } else {
-                        Spacer(Modifier.height(8.dp))
-                    }
-                    Text(
-                        series.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = scheme.onSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        when {
-                            allCompleted -> stringResource(R.string.library_status_completed)
-                            completedCount > 0 -> stringResource(R.string.manga_chapter_progress, completedCount, series.chapterCount)
-                            else -> stringResource(R.string.manga_chapter_count, series.chapterCount)
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (started && !allCompleted) scheme.primary else scheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
     }
 }

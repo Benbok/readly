@@ -10,7 +10,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
@@ -19,22 +21,34 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import com.example.readly.data.library.Book
+import com.example.readly.data.library.BookFormat
 import com.example.readly.data.library.BookRepository
+import com.example.readly.data.library.CatalogItem
 import com.example.readly.data.library.isComic
 import com.example.readly.data.library.ComicImportException
 import com.example.readly.data.library.DuplicateBookException
 import com.example.readly.data.library.Fb2ImportException
 import com.example.readly.data.library.LibraryEntry
+import com.example.readly.data.library.PdfImportException
+import com.example.readly.data.library.PdfLockedException
 import com.example.readly.data.library.LibrarySection
+import com.example.readly.data.library.ShelfItemKey
+import com.example.readly.data.library.ShelfScope
+import com.example.readly.data.library.UserShelf
+import com.example.readly.data.library.UserShelfStore
 import com.example.readly.data.library.section
 import com.example.readly.data.manga.DuplicateMangaException
 import com.example.readly.data.manga.MangaImportException
 import com.example.readly.data.manga.MangaImportFailure
 import com.example.readly.data.manga.MangaRepository
 import com.example.readly.feature.library.LibraryScreen
+import com.example.readly.feature.companion.CompanionModel
+import com.example.readly.feature.companion.CompanionIntro
+import com.example.readly.feature.companion.CompanionScreen
 import com.example.readly.feature.manga.MangaReaderActivity
 import com.example.readly.feature.reader.ComicReaderActivity
 import com.example.readly.feature.profile.ProfileActivity
+import com.example.readly.feature.reader.PdfReaderActivity
 import com.example.readly.feature.reader.ReaderActivity
 import com.example.readly.ui.theme.ReadlyTheme
 import kotlinx.coroutines.CancellationException
@@ -46,10 +60,12 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val model by lazy { ViewModelProvider(this)[LibraryViewModel::class.java] }
+    private val companion by lazy { ViewModelProvider(this)[CompanionModel::class.java] }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (intent.action == Intent.ACTION_MAIN) companion.firstLaunch()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) { model.externalOpens.collect(::openBook) }
         }
@@ -61,6 +77,9 @@ class MainActivity : ComponentActivity() {
                 if (it != null) model.importFolder(it)
             }
             ReadlyTheme {
+                LaunchedEffect(model.section) {
+                    if (model.section == LibrarySection.READLYBOT) companion.open() else companion.leaveTab()
+                }
                 LibraryScreen(
                     model = model,
                     onProfile = { startActivity(Intent(this, ProfileActivity::class.java)) },
@@ -69,7 +88,18 @@ class MainActivity : ComponentActivity() {
                     // Providers do not consistently assign the same MIME type to .cbr files.
                     choose = { picker.launch(arrayOf("*/*")) },
                     chooseFolder = { folderPicker.launch(null) },
+                    companionContent = { active ->
+                        val localBooks = remember(model.entries) { model.entries.associate { it.book.id to it.book } }
+                        CompanionScreen(companion, openLink = ::openTelegram,
+                            download = { item -> companion.download(item, model.repository, model::refresh) },
+                            localBooks = localBooks,
+                            export = { book -> companion.export(book, model.repository) },
+                            isActive = active,
+                            openBook = ::openBook,
+                        )
+                    },
                 )
+                CompanionIntro(companion) { model.section = LibrarySection.READLYBOT }
             }
         }
         if (savedInstanceState == null) receiveBook(intent)
@@ -77,7 +107,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.action == Intent.ACTION_VIEW || intent.action == Intent.ACTION_SEND) companion.closeForExternalImport()
         receiveBook(intent)
+    }
+
+    private fun openTelegram(link: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)))
+            companion.telegramOpened()
+        } catch (_: android.content.ActivityNotFoundException) {
+            companion.linkUnavailable()
+        }
     }
 
     private fun receiveBook(intent: Intent) {
@@ -99,7 +139,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openBook(book: Book) {
-        val reader = if (book.format.isComic) ComicReaderActivity::class.java else ReaderActivity::class.java
+        val reader = when {
+            book.format == BookFormat.PDF -> PdfReaderActivity::class.java
+            book.format.isComic -> ComicReaderActivity::class.java
+            else -> ReaderActivity::class.java
+        }
         startActivity(Intent(this, reader).putExtra(ReaderActivity.BOOK_ID, book.id))
     }
 
@@ -113,6 +157,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        companion.resumed()
         model.refresh()
         model.cleanDeletedBooks()
     }
@@ -121,12 +166,17 @@ class MainActivity : ComponentActivity() {
 class LibraryViewModel(app: android.app.Application) : AndroidViewModel(app) {
     val repository = BookRepository(app)
     internal val mangaRepository = MangaRepository(app)
+    internal val shelfStore = UserShelfStore(app)
     internal var entries by mutableStateOf(repository.catalog())
         private set
     internal var mangaSeries by mutableStateOf(mangaRepository.seriesList())
         private set
+    internal var shelfState by mutableStateOf(shelfStore.read())
+        private set
     internal var section by mutableStateOf(
-        if (entries.isNotEmpty() && entries.all { it.book.format.section == LibrarySection.COMICS }) LibrarySection.COMICS else LibrarySection.BOOKS,
+        if ((entries.isNotEmpty() && entries.all { it.book.format.section == LibrarySection.COMICS_MANGA }) ||
+            (entries.isEmpty() && mangaSeries.isNotEmpty())
+        ) LibrarySection.COMICS_MANGA else LibrarySection.BOOKS,
     )
     internal var importRevision by mutableStateOf(0)
         private set
@@ -147,12 +197,50 @@ class LibraryViewModel(app: android.app.Application) : AndroidViewModel(app) {
     fun refresh() {
         entries = repository.catalog()
         mangaSeries = mangaRepository.seriesList()
-        if (section == LibrarySection.COMICS && entries.none { it.book.format.section == LibrarySection.COMICS }) {
+        shelfState = shelfStore.read()
+        val hasVisual = entries.any { it.book.format.section == LibrarySection.COMICS_MANGA } || mangaSeries.isNotEmpty()
+        if (section == LibrarySection.COMICS_MANGA && !hasVisual) {
             section = LibrarySection.BOOKS
         }
-        if (section == LibrarySection.MANGA && mangaSeries.isEmpty()) {
-            section = LibrarySection.BOOKS
+    }
+
+    internal fun createShelf(scope: ShelfScope, name: String, assignItemKey: String? = null): UserShelf {
+        val created = shelfStore.createShelf(scope, name)
+        if (assignItemKey != null) {
+            shelfState = shelfStore.assignItem(assignItemKey, scope, created.id)
+            notices.trySend(LibraryNotice(R.string.library_shelf_moved, created.name))
+        } else {
+            shelfState = shelfStore.read()
+            notices.trySend(LibraryNotice(R.string.library_shelf_created, created.name))
         }
+        return created
+    }
+
+    internal fun renameShelf(shelfId: String, name: String) {
+        shelfState = shelfStore.renameShelf(shelfId, name)
+        notices.trySend(LibraryNotice(R.string.library_shelf_renamed))
+    }
+
+    internal fun deleteShelf(shelfId: String) {
+        shelfState = shelfStore.deleteShelf(shelfId)
+        notices.trySend(LibraryNotice(R.string.library_shelf_deleted))
+    }
+
+    internal fun assignToShelf(itemKey: String, scope: ShelfScope, shelfId: String?) {
+        shelfState = shelfStore.assignItem(itemKey, scope, shelfId)
+        if (shelfId == null) {
+            notices.trySend(LibraryNotice(R.string.library_shelf_removed_item))
+        } else {
+            shelfState.shelfById(shelfId)?.let { shelf ->
+                notices.trySend(LibraryNotice(R.string.library_shelf_moved, shelf.name))
+            }
+        }
+    }
+
+    internal fun assignItemsToShelf(itemKeys: Collection<String>, scope: ShelfScope, shelfId: String) {
+        if (itemKeys.isEmpty()) return
+        shelfState = shelfStore.assignItems(itemKeys, scope, shelfId)
+        notices.trySend(LibraryNotice(R.string.library_shelf_added_count, itemKeys.size.toString()))
     }
     fun cleanDeletedBooks() {
         viewModelScope.launch {
@@ -169,6 +257,28 @@ class LibraryViewModel(app: android.app.Application) : AndroidViewModel(app) {
     internal fun setCompleted(entry: LibraryEntry) {
         repository.setCompleted(entry.book.id, !entry.completed)
         refresh()
+    }
+
+    internal fun renameItem(item: CatalogItem, title: String) {
+        if (busy) return
+        busy = true
+        viewModelScope.launch {
+            try {
+                val saved = when (item) {
+                    is CatalogItem.BookItem -> repository.renameBook(item.entry.book.id, title)
+                    is CatalogItem.MangaItem -> mangaRepository.renameSeries(item.series.id, title)
+                }
+                refresh()
+                notices.trySend(LibraryNotice(if (saved) R.string.library_renamed else R.string.library_rename_error))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                notices.trySend(LibraryNotice(R.string.library_rename_error))
+            } finally {
+                busy = false
+                importPending()
+            }
+        }
     }
 
     fun import(uri: Uri) {
@@ -225,6 +335,8 @@ class LibraryViewModel(app: android.app.Application) : AndroidViewModel(app) {
             val message = when (error) {
                 is ComicImportException -> R.string.comic_import_error
                 is Fb2ImportException -> R.string.fb2_import_error
+                is PdfLockedException -> R.string.pdf_locked_error
+                is PdfImportException -> R.string.pdf_import_error
                 is SecurityException -> if (request.open) R.string.external_import_unreadable else R.string.import_error
                 else -> R.string.import_error
             }
@@ -246,7 +358,7 @@ class LibraryViewModel(app: android.app.Application) : AndroidViewModel(app) {
             try {
                 mangaRepository.importFolder(treeUri, untitled)
                 refresh()
-                section = LibrarySection.MANGA
+                section = LibrarySection.COMICS_MANGA
                 importRevision++
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -279,8 +391,10 @@ class LibraryViewModel(app: android.app.Application) : AndroidViewModel(app) {
         busy = true
         viewModelScope.launch {
             val message = try {
-                if (mangaRepository.deleteSeries(seriesId)) R.string.manga_deleted
-                else R.string.manga_delete_error
+                if (mangaRepository.deleteSeries(seriesId)) {
+                    shelfStore.removeItem(ShelfItemKey.manga(seriesId))
+                    R.string.manga_deleted
+                } else R.string.manga_delete_error
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

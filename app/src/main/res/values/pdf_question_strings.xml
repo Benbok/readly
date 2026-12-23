@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pdf_ask_title">Спросить по PDF</string>
+    <string name="pdf_ask_send_note">В DeepSeek уйдут вопрос и текст со всех страниц PDF, независимо от места чтения. Сам файл и изображения не отправляются.</string>
+    <string name="pdf_ask_send_with_role">В DeepSeek уйдут роль, вопрос и доступный текст всех страниц PDF. Файл и изображения не отправляются.</string>
+    <string name="pdf_ask_text_pages">Извлечён текст: %1$d из %2$d стр. Страницы без текстового слоя не отправляются.</string>
+    <string name="pdf_ask_too_large">Текст PDF не помещается в один запрос. Чтобы не отвечать по части документа, Readly не сокращает контекст.</string>
+    <string name="pdf_ask_preview_hide">Скрыть предпросмотр</string>
+</resources>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="library_rename_action">Переименовать</string>
+    <string name="library_rename_title">Изменить название</string>
+    <string name="library_rename_field">Название</string>
+    <string name="library_rename_hint">Меняется только название в Readly. Исходный файл или папка останутся без изменений.</string>
+    <string name="library_rename_invalid">Введите название в одну строку (до %1$d знаков).</string>
+    <string name="library_renamed">Название сохранено</string>
+    <string name="library_rename_error">Не удалось изменить название. Попробуйте ещё раз.</string>
+</resources>

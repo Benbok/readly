@@ -1,5 +1,8 @@
 package com.example.readly.data.library
 
+import com.example.readly.data.manga.MangaChapter
+import com.example.readly.data.manga.MangaPosition
+import com.example.readly.data.manga.MangaSeries
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -28,5 +31,34 @@ class LibraryCatalogTest {
         assertEquals(LibraryStatus.READING, legacy.status)
         assertEquals(LibraryStatus.READING, legacy.copy(progress = 0.999).status)
         assertEquals(LibraryStatus.COMPLETED, legacy.copy(completed = true).status)
+    }
+
+    @Test fun unifiedCatalogOrdersComicsAndMangaByRecencyAndSearchesBoth() {
+        val comic = CatalogItem.BookItem(
+            LibraryEntry(Book("c1", "Пёс-детектив", "Автор", BookFormat.CBZ), lastRead = 50, progress = 0.4),
+        )
+        val manga = CatalogItem.MangaItem(
+            MangaSeries(
+                id = "m1",
+                title = "Ван Пис",
+                sourceKey = "tree:1",
+                chapters = listOf(
+                    MangaChapter("ch1", "Глава 1", 0, emptyList()),
+                    MangaChapter("ch2", "Глава 2", 1, emptyList()),
+                ),
+                coverFileName = null,
+                lastChapterId = "ch2",
+                chapterPositions = mapOf("ch2" to MangaPosition("ch2", 0, 0.2f)),
+                completedChapterIds = setOf("ch1"),
+                lastRead = 100,
+            ),
+        )
+        val items = listOf(comic, manga)
+        assertEquals(listOf(manga, comic), LibraryShelf.READING.selectItems(items))
+        assertEquals(listOf(comic), items.searchCatalog("пес"))
+        assertEquals(listOf(manga), items.searchCatalog("ван"))
+        assertEquals(0.5f, manga.progress)
+        assertEquals(ShelfScope.COMICS_MANGA, comic.scope)
+        assertEquals(ShelfScope.COMICS_MANGA, manga.scope)
     }
 }

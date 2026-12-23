@@ -2,16 +2,21 @@ package com.example.readly.data.ai
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+
+/** A stored value that cannot be recovered by retrying a read. Not used for storage/service outages. */
+internal class UnreadableCredentialException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 internal class DeepSeekKeyStore(context: Context, name: String = "deepseek-credential-v1") {
     private val file = AtomicFile(File(context.noBackupFilesDir, name))
@@ -22,12 +27,18 @@ internal class DeepSeekKeyStore(context: Context, name: String = "deepseek-crede
             if (file.baseFile.exists()) throw error
             return@synchronized null
         }
-        if (data.size !in 29..1024) throw IOException("Invalid credential data")
-        val key = loadKeyStore().getKey(alias, null) as? SecretKey
-            ?: throw IOException("Credential key unavailable")
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, data.copyOfRange(0, IV_BYTES)))
-        val plaintext = cipher.doFinal(data, IV_BYTES, data.size - IV_BYTES)
+        if (data.size !in 29..1024) throw UnreadableCredentialException("Invalid credential data")
+        val plaintext = try {
+            val key = loadKeyStore().getKey(alias, null) as? SecretKey
+                ?: throw UnreadableCredentialException("Credential key unavailable")
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, data.copyOfRange(0, IV_BYTES)))
+            cipher.doFinal(data, IV_BYTES, data.size - IV_BYTES)
+        } catch (error: KeyPermanentlyInvalidatedException) {
+            throw UnreadableCredentialException("Credential key invalidated", error)
+        } catch (error: AEADBadTagException) {
+            throw UnreadableCredentialException("Credential data cannot be authenticated", error)
+        }
         try { plaintext.decodeToString() } finally { plaintext.fill(0) }
     }
 

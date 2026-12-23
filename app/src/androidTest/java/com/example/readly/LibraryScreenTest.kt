@@ -1,5 +1,6 @@
 package com.example.readly
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Bundle
@@ -31,6 +32,7 @@ class LibraryScreenTest {
         val book = BookChatTestFixtures.importBook(context, title, listOf(listOf("Тестовая глава.")))
         try {
             ActivityScenario.launch(MainActivity::class.java).use {
+                dismissIntroIfNeeded()
                 search("елка в читальне")
                 label(title)
                 capture("library-search")
@@ -70,6 +72,7 @@ class LibraryScreenTest {
             repository.setCompleted(finished.id, true)
             repeat(6) { add("Письма с севера · ${it + 1}") }
             ActivityScenario.launch(MainActivity::class.java).use {
+                dismissIntroIfNeeded()
                 label("Сейчас читаю")
                 label(recent.title)
                 label("Продолжить")
@@ -137,6 +140,12 @@ class LibraryScreenTest {
         } finally {
             repository.saveSettings(previous)
             repository.deleteBook(book.id)
+        }
+    }
+
+    private fun dismissIntroIfNeeded() {
+        if (!context.getSharedPreferences("readlybot-ui", Context.MODE_PRIVATE).getBoolean("intro-seen", false)) {
+            click(context.getString(R.string.companion_skip))
         }
     }
 

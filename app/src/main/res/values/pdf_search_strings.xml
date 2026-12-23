@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pdf_search_title">Поиск по тексту PDF</string>
+    <string name="pdf_search_query">Слово или фраза</string>
+    <string name="pdf_search_clear">Очистить запрос</string>
+    <string name="pdf_search_progress">Проверено %1$d из %2$d страниц</string>
+    <string name="pdf_search_error">Не удалось завершить поиск.</string>
+    <string name="pdf_search_unavailable">На этом устройстве поиск по PDF недоступен. Документ можно читать как обычно.</string>
+    <string name="pdf_search_partial">Поиск неполный. Страниц с совпадениями: %1$d</string>
+    <string name="pdf_search_no_text">В документе нет текстового слоя. Поиск по сканам без распознанного текста недоступен.</string>
+    <string name="pdf_search_no_match">Совпадений не найдено.</string>
+    <string name="pdf_search_found">Страниц с совпадениями: %1$d</string>
+    <string name="pdf_settings_title">Настройки PDF</string>
+    <string name="pdf_outline_loading">Загружаем оглавление…</string>
+    <string name="pdf_outline_empty">В этом PDF нет оглавления.</string>
+    <string name="pdf_outline_count">Пунктов: %1$d</string>
+    <string name="pdf_outline_page">Стр. %1$d</string>
+    <string name="pdf_search_prev_match">Предыдущая страница с совпадением</string>
+    <string name="pdf_search_next_match">Следующая страница с совпадением</string>
+    <string name="pdf_search_bar_count">%1$d / %2$d</string>
+    <string name="pdf_search_matches_on_page">Совпадений: %1$d</string>
+</resources>

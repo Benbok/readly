@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.DocumentsContract
+import com.example.readly.data.library.normalizedLibraryTitle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -57,6 +58,15 @@ internal class MangaRepository(context: Context) {
 
     fun series(id: String): MangaSeries? = synchronized(dataLock) {
         loadSeries(id)
+    }
+
+    suspend fun renameSeries(id: String, input: String): Boolean = withContext(Dispatchers.IO) {
+        val title = normalizedLibraryTitle(input) ?: return@withContext false
+        synchronized(dataLock) {
+            if (!prefs.contains("series:$id")) return@synchronized false
+            val series = loadSeries(id) ?: return@synchronized false
+            series.title == title || prefs.edit().putString("displayTitle:$id", title).commit()
+        }
     }
 
     fun coverFile(seriesId: String): File = File(File(rootDir, seriesId), COVER_FILE)
@@ -118,7 +128,8 @@ internal class MangaRepository(context: Context) {
         require(isSafeId(seriesId))
         mutations.withLock {
             synchronized(dataLock) {
-                if (!prefs.edit().remove("series:$seriesId").remove("progress:$seriesId").commit()) {
+                if (!prefs.edit().remove("series:$seriesId").remove("progress:$seriesId")
+                        .remove("displayTitle:$seriesId").commit()) {
                     throw IOException()
                 }
                 File(rootDir, seriesId).deleteRecursively()
@@ -444,7 +455,7 @@ internal class MangaRepository(context: Context) {
             val lastChapterId = progress.optString("lastChapterId").takeIf { it.isNotBlank() }
             MangaSeries(
                 id = id,
-                title = json.getString("title"),
+                title = prefs.getString("displayTitle:$id", null) ?: json.getString("title"),
                 sourceKey = json.optString("sourceKey"),
                 chapters = chapters,
                 coverFileName = cover,

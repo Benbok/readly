@@ -1,16 +1,20 @@
 package com.example.readly.feature.reader
 
 import android.os.Bundle
+import android.provider.Settings
 import android.view.ActionMode
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
+import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -20,6 +24,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -35,8 +40,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -107,6 +114,8 @@ class ReaderActivity : FragmentActivity() {
     private var controls by mutableStateOf(false)
     private var settings by mutableStateOf(ReadingSettings())
     private var sheet by mutableStateOf<ReaderSheet?>(null)
+    private var settingsTab by mutableStateOf(SettingsTab.TEXT)
+    private var activeSlider by mutableStateOf<ActiveReaderSlider?>(null)
     private var selection by mutableStateOf<Locator?>(null)
     private var marks by mutableStateOf(emptyList<ReadingMark>())
     private var wordReader: WordReading? = null
@@ -135,6 +144,7 @@ class ReaderActivity : FragmentActivity() {
         super.onCreate(null)
         enableEdgeToEdge()
         settings = ReadingSettings.from(repository.settings())
+        applyBrightness(settings.brightness)
         setContent { ReaderTheme(settings.palette) { Reader() } }
         lifecycleScope.launch {
             try {
@@ -355,22 +365,29 @@ class ReaderActivity : FragmentActivity() {
         val active = navigator
         val affectsLayout = previous.copy(
             palette = next.palette,
+            brightness = next.brightness,
             wordsPerMinute = next.wordsPerMinute,
             edgeTapNavigation = next.edgeTapNavigation,
             volumeKeyNavigation = next.volumeKeyNavigation,
         ) != next
         val affectsPreferences = previous.copy(
+            topMargin = next.topMargin,
+            bottomMargin = next.bottomMargin,
+            brightness = next.brightness,
             wordsPerMinute = next.wordsPerMinute,
             edgeTapNavigation = next.edgeTapNavigation,
             volumeKeyNavigation = next.volumeKeyNavigation,
         ) != next
         if (affectsLayout) chat?.clearInfothequePage()
         settings = next
+        if (previous.brightness != next.brightness) applyBrightness(next.brightness)
         repository.saveSettings(next.toJson())
         if (next.mode != ReadingMode.WORDS && affectsPreferences) active?.submitPreferences(next.preferences())
         val stopped = stoppedWord
         if (stopped != null && previous.palette != next.palette) showStoppedWord(stopped)
     }
+
+    private fun applyBrightness(brightness: Int) = applyWindowBrightness(window, brightness)
 
     /** Переключает способ чтения из шторки настроек. */
     private fun selectMode(mode: ReadingMode) {
@@ -663,7 +680,20 @@ class ReaderActivity : FragmentActivity() {
             }
         }
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        Box(Modifier.fillMaxSize().background(palette.background).safeDrawingPadding()) {
+        val marginTapInteraction = remember { MutableInteractionSource() }
+        Box(
+            Modifier.fillMaxSize()
+                .background(palette.background)
+                .safeDrawingPadding()
+                .then(
+                    if (!wordsMode && active != null && (settings.topMargin > 0 || settings.bottomMargin > 0)) {
+                        Modifier.clickable(
+                            interactionSource = marginTapInteraction,
+                            indication = null,
+                        ) { controls = !controls }
+                    } else Modifier,
+                ),
+        ) {
             if (entry == null || opened == null) {
                 Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(stringResource(if (failed) R.string.open_error else R.string.opening), color = palette.ink)
@@ -680,7 +710,10 @@ class ReaderActivity : FragmentActivity() {
                         } }
                     } },
                     modifier = if (wordsMode) Modifier.fillMaxSize().alpha(0f).clearAndSetSemantics { }
-                        else Modifier.fillMaxSize(),
+                        else Modifier.fillMaxSize().padding(
+                            top = settings.topMargin.dp,
+                            bottom = settings.bottomMargin.dp,
+                        ),
                 )
                 if (wordsMode) {
                     WordStageScreen(
@@ -702,7 +735,26 @@ class ReaderActivity : FragmentActivity() {
                         onToText = { returnToText(ReadingMode.SCROLL) },
                     )
                 }
-                val showControls = !wordsMode && controls && active != null
+                if (!wordsMode && sheet == ReaderSheet.SETTINGS) {
+                    when (activeSlider) {
+                        ActiveReaderSlider.TOP_MARGIN -> Box(
+                            Modifier.align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .padding(top = settings.topMargin.dp)
+                                .height(1.dp)
+                                .background(palette.accent.copy(alpha = 0.7f)),
+                        )
+                        ActiveReaderSlider.BOTTOM_MARGIN -> Box(
+                            Modifier.align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .padding(bottom = settings.bottomMargin.dp)
+                                .height(1.dp)
+                                .background(palette.accent.copy(alpha = 0.7f)),
+                        )
+                        else -> Unit
+                    }
+                }
+                val showControls = !wordsMode && controls && active != null && sheet != ReaderSheet.SETTINGS
                 AnimatedVisibility(showControls, Modifier.align(Alignment.TopCenter),
                     enter = fadeIn(tween(150)), exit = fadeOut(tween(150))) {
                     Row(
@@ -771,6 +823,18 @@ class ReaderActivity : FragmentActivity() {
                 }
                 val panel = sheet
                 if (panel != null) {
+                    val isSettings = panel == ReaderSheet.SETTINGS
+                    val sliderDragging = isSettings && activeSlider != null
+                    val sheetContainerColor by animateColorAsState(
+                        targetValue = if (sliderDragging) Color.Transparent else palette.background,
+                        animationSpec = tween(140),
+                        label = "reader sheet container",
+                    )
+                    val handleAlpha by animateFloatAsState(
+                        targetValue = if (sliderDragging) 0f else 1f,
+                        animationSpec = tween(140),
+                        label = "reader sheet handle",
+                    )
                     ModalBottomSheet(
                         onDismissRequest = {
                             if (panel == ReaderSheet.INFO) info.invalidate()
@@ -778,11 +842,18 @@ class ReaderActivity : FragmentActivity() {
                                 chat?.onClose()
                                 controls = false
                             }
+                            activeSlider = null
                             sheet = null
                         },
-                        containerColor = palette.background,
+                        scrimColor = if (isSettings) Color.Transparent else BottomSheetDefaults.ScrimColor,
+                        containerColor = sheetContainerColor,
                         contentColor = palette.ink,
                         sheetState = sheetState,
+                        dragHandle = {
+                            Box(Modifier.graphicsLayer { alpha = handleAlpha }) {
+                                BottomSheetDefaults.DragHandle(color = palette.ink.copy(alpha = 0.24f))
+                            }
+                        },
                     ) {
                         if (panel == ReaderSheet.CHAT) {
                             chat?.let { session ->
@@ -800,7 +871,22 @@ class ReaderActivity : FragmentActivity() {
                                 sheet = null
                             })
                         } else if (panel == ReaderSheet.SETTINGS) {
-                            ReadingSettingsPanel(settings, palette, ::selectMode, ::updateSettings)
+                            ReadingSettingsPanel(
+                                settings = settings,
+                                palette = palette,
+                                selectedTab = settingsTab,
+                                activeSlider = activeSlider,
+                                onSelectTab = {
+                                    activeSlider = null
+                                    settingsTab = it
+                                },
+                                onActiveSliderChange = { slider, dragging ->
+                                    if (dragging) activeSlider = slider
+                                    else if (activeSlider == slider) activeSlider = null
+                                },
+                                selectMode = ::selectMode,
+                                update = ::updateSettings,
+                            )
                         } else {
                             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                                 .padding(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
@@ -1027,6 +1113,9 @@ private data class ReadingSettings(
     val fontSize: Int = 18,
     val spacing: Int = 15,
     val margins: Int = 20,
+    val topMargin: Int = 0,
+    val bottomMargin: Int = 0,
+    val brightness: Int = BRIGHTNESS_SYSTEM,
     val serif: Boolean = true,
     val mode: ReadingMode = ReadingMode.SCROLL,
     val resumeMode: ReadingMode = ReadingMode.SCROLL,
@@ -1046,7 +1135,10 @@ private data class ReadingSettings(
     )
 
     fun toJson(): JSONObject = JSONObject().put("palette", palette.name).put("fontSize", fontSize)
-        .put("spacing", spacing).put("margins", margins).put("serif", serif)
+        .put("spacing", spacing).put("margins", margins)
+        .put("topMargin", topMargin).put("bottomMargin", bottomMargin)
+        .put("brightness", brightness)
+        .put("serif", serif)
         .put("mode", mode.name).put("resumeMode", resumeMode.name)
         .put("wordsPerMinute", wordsPerMinute)
         .put("edgeTapNavigation", edgeTapNavigation)
@@ -1058,11 +1150,18 @@ private data class ReadingSettings(
             val resume = ReadingMode.entries.find {
                 it.name == json.optString("resumeMode") && it != ReadingMode.WORDS
             } ?: if (saved != ReadingMode.WORDS) saved else ReadingMode.SCROLL
+            val rawBrightness = json.optInt("brightness", BRIGHTNESS_SYSTEM)
+            val brightness = if (rawBrightness < 0) BRIGHTNESS_SYSTEM else {
+                rawBrightness.coerceIn(MIN_READER_BRIGHTNESS, MAX_READER_BRIGHTNESS)
+            }
             return ReadingSettings(
                 palette = ReaderPalette.entries.find { it.name == json.optString("palette") } ?: ReaderPalette.PAPER,
                 fontSize = json.optInt("fontSize", 18).coerceIn(14, 32),
                 spacing = json.optInt("spacing", 15).coerceIn(12, 20),
                 margins = json.optInt("margins", 20).coerceIn(0, 48),
+                topMargin = json.optInt("topMargin", 0).coerceIn(0, 64),
+                bottomMargin = json.optInt("bottomMargin", 0).coerceIn(0, 64),
+                brightness = brightness,
                 serif = json.optBoolean("serif", true),
                 mode = saved,
                 resumeMode = resume,
@@ -1260,215 +1359,375 @@ private fun WordStage(text: String, baseSize: Int, serif: Boolean, color: Color)
 
 /* ---------- Настройки чтения ---------- */
 
+private enum class SettingsTab(val label: Int) {
+    TEXT(R.string.section_text),
+    MARGINS(R.string.settings_tab_margins),
+    READING(R.string.section_reading),
+}
+
+private enum class ActiveReaderSlider {
+    SPACING,
+    SIDE_MARGIN,
+    TOP_MARGIN,
+    BOTTOM_MARGIN,
+    BRIGHTNESS,
+    SPEED,
+}
+
+private fun ReadingSettings.canReset(tab: SettingsTab): Boolean = when (tab) {
+    SettingsTab.TEXT -> palette != ReaderPalette.PAPER || fontSize != 18 || spacing != 15 || !serif
+    SettingsTab.MARGINS -> margins != 20 || topMargin != 0 || bottomMargin != 0
+    SettingsTab.READING -> brightness != BRIGHTNESS_SYSTEM || if (mode == ReadingMode.WORDS) {
+        wordsPerMinute != 300
+    } else {
+        !edgeTapNavigation || volumeKeyNavigation
+    }
+}
+
+private fun ReadingSettings.reset(tab: SettingsTab): ReadingSettings = when (tab) {
+    SettingsTab.TEXT -> copy(
+        palette = ReaderPalette.PAPER,
+        fontSize = 18,
+        spacing = 15,
+        serif = true,
+    )
+    SettingsTab.MARGINS -> copy(
+        margins = 20,
+        topMargin = 0,
+        bottomMargin = 0,
+    )
+    SettingsTab.READING -> if (mode == ReadingMode.WORDS) {
+        copy(brightness = BRIGHTNESS_SYSTEM, wordsPerMinute = 300)
+    } else {
+        copy(brightness = BRIGHTNESS_SYSTEM, edgeTapNavigation = true, volumeKeyNavigation = false)
+    }
+}
+
 @Composable
 private fun ReadingSettingsPanel(
     settings: ReadingSettings,
     palette: ReaderPalette,
+    selectedTab: SettingsTab,
+    activeSlider: ActiveReaderSlider?,
+    onSelectTab: (SettingsTab) -> Unit,
+    onActiveSliderChange: (ActiveReaderSlider, Boolean) -> Unit,
     selectMode: (ReadingMode) -> Unit,
     update: (ReadingSettings) -> Unit,
 ) {
-    // Шторка одной высоты во всех режимах: иначе появление слайдера скорости меняет
-    // размер содержимого и якоря ModalBottomSheet пересчитываются во время жеста.
-    Column(Modifier.fillMaxWidth().fillMaxHeight(0.88f)) {
-        Text(
-            stringResource(R.string.reading_settings_title),
-            Modifier.padding(horizontal = 20.dp).padding(top = 2.dp),
-            style = MaterialTheme.typography.titleLarge,
-        )
-        ReadingPreview(settings, palette, Modifier.padding(horizontal = 20.dp).padding(top = 10.dp))
+    val isDragging = activeSlider != null
+    val chromeAlpha by animateFloatAsState(
+        targetValue = if (isDragging) 0f else 1f,
+        animationSpec = tween(140),
+        label = "reader settings chrome",
+    )
+    fun sliderAlpha(slider: ActiveReaderSlider): Float =
+        if (!isDragging || activeSlider == slider) 1f else 0f
+
+    val canReset = settings.canReset(selectedTab)
+
+    // Фиксированная компактная высота во всех вкладках: сверху видна живая страница книги,
+    // а при переключении вкладок якоря ModalBottomSheet не прыгают.
+    Column(Modifier.fillMaxWidth().fillMaxHeight(0.48f)) {
+        Row(
+            Modifier.fillMaxWidth()
+                .padding(start = 20.dp, end = 12.dp, top = 2.dp)
+                .graphicsLayer { alpha = chromeAlpha },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                stringResource(R.string.reading_settings_title),
+                style = MaterialTheme.typography.titleLarge,
+            )
+            TextButton(
+                enabled = !isDragging && canReset,
+                onClick = { update(settings.reset(selectedTab)) },
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = palette.accent,
+                    disabledContentColor = palette.mutedInk.copy(alpha = 0.45f),
+                ),
+            ) {
+                Text(stringResource(R.string.settings_reset), style = MaterialTheme.typography.labelLarge)
+            }
+        }
+        SingleChoiceSegmentedButtonRow(
+            Modifier.fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(top = 6.dp, bottom = 6.dp)
+                .graphicsLayer { alpha = chromeAlpha },
+        ) {
+            SettingsTab.entries.forEachIndexed { index, tab ->
+                SegmentedButton(
+                    selected = selectedTab == tab,
+                    onClick = { onSelectTab(tab) },
+                    shape = SegmentedButtonDefaults.itemShape(index = index, count = SettingsTab.entries.size),
+                    colors = SegmentedButtonDefaults.colors(
+                        activeContainerColor = palette.ink.copy(alpha = 0.10f),
+                        activeContentColor = palette.ink,
+                        activeBorderColor = palette.ink.copy(alpha = 0.28f),
+                        inactiveContainerColor = Color.Transparent,
+                        inactiveContentColor = palette.ink.copy(alpha = 0.72f),
+                        inactiveBorderColor = palette.ink.copy(alpha = 0.20f),
+                    ),
+                    label = { Text(stringResource(tab.label), maxLines = 1, style = MaterialTheme.typography.labelLarge) },
+                )
+            }
+        }
         Column(
             Modifier.fillMaxWidth().weight(1f)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(top = 6.dp, bottom = 28.dp),
+                .padding(horizontal = 8.dp)
+                .padding(top = 4.dp, bottom = 24.dp),
         ) {
-            SectionTitle(stringResource(R.string.section_theme))
-            ThemeRow(settings, palette) { update(settings.copy(palette = it)) }
-
-            SectionTitle(stringResource(R.string.section_text))
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stringResource(R.string.font_size_label), style = MaterialTheme.typography.bodyLarge)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    HoldButton(
-                        icon = R.drawable.ic_minus,
-                        description = stringResource(R.string.decrease),
-                        color = palette.ink.copy(alpha = 0.08f),
-                        contentColor = palette.ink,
-                        enabled = settings.fontSize > 14,
-                        modifier = Modifier.size(40.dp),
-                        onStep = { update(settings.copy(fontSize = (settings.fontSize - 1).coerceIn(14, 32))) },
-                    )
-                    Text(
-                        stringResource(R.string.value_sp, settings.fontSize),
-                        Modifier.widthIn(min = 44.dp),
-                        style = MaterialTheme.typography.bodyLarge,
-                        textAlign = TextAlign.Center,
-                    )
-                    HoldButton(
-                        icon = R.drawable.ic_plus,
-                        description = stringResource(R.string.increase),
-                        color = palette.ink.copy(alpha = 0.08f),
-                        contentColor = palette.ink,
-                        enabled = settings.fontSize < 32,
-                        modifier = Modifier.size(40.dp),
-                        onStep = { update(settings.copy(fontSize = (settings.fontSize + 1).coerceIn(14, 32))) },
-                    )
-                }
-            }
-            SettingSlider(
-                label = stringResource(R.string.spacing_label),
-                valueLabel = String.format("%.1f", settings.spacing / 10.0),
-                value = settings.spacing / 10f,
-                range = 1.2f..2.0f,
-                steps = 7,
-                ink = palette.ink,
-            ) { update(settings.copy(spacing = (it * 10).roundToInt().coerceIn(12, 20))) }
-            SettingSlider(
-                label = stringResource(R.string.margins_label),
-                valueLabel = stringResource(R.string.value_dp, settings.margins),
-                value = settings.margins.toFloat(),
-                range = 0f..48f,
-                steps = 11,
-                ink = palette.ink,
-            ) { update(settings.copy(margins = ((it / 4).roundToInt() * 4).coerceIn(0, 48))) }
-            Text(
-                stringResource(R.string.font_family),
-                Modifier.padding(top = 10.dp, bottom = 6.dp),
-                style = MaterialTheme.typography.bodyLarge,
-            )
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                listOf(true to R.string.serif, false to R.string.sans).forEachIndexed { index, (serif, label) ->
-                    SegmentedButton(
-                        selected = settings.serif == serif,
-                        onClick = { update(settings.copy(serif = serif)) },
-                        shape = SegmentedButtonDefaults.itemShape(index = index, count = 2),
-                        colors = SegmentedButtonDefaults.colors(
-                            activeContainerColor = palette.ink.copy(alpha = 0.10f),
-                            activeContentColor = palette.ink,
-                            activeBorderColor = palette.ink.copy(alpha = 0.28f),
-                            inactiveContainerColor = Color.Transparent,
-                            inactiveContentColor = palette.ink.copy(alpha = 0.72f),
-                            inactiveBorderColor = palette.ink.copy(alpha = 0.20f),
+            when (selectedTab) {
+                SettingsTab.TEXT -> {
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .graphicsLayer { alpha = chromeAlpha },
+                    ) {
+                        ThemeRow(settings, palette) { update(settings.copy(palette = it)) }
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(stringResource(R.string.font_size_label), style = MaterialTheme.typography.bodyLarge)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                HoldButton(
+                                    icon = R.drawable.ic_minus,
+                                    description = stringResource(R.string.decrease),
+                                    color = palette.ink.copy(alpha = 0.08f),
+                                    contentColor = palette.ink,
+                                    enabled = settings.fontSize > 14,
+                                    modifier = Modifier.size(40.dp),
+                                    onStep = { update(settings.copy(fontSize = (settings.fontSize - 1).coerceIn(14, 32))) },
+                                )
+                                Text(
+                                    stringResource(R.string.value_sp, settings.fontSize),
+                                    Modifier.widthIn(min = 44.dp),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    textAlign = TextAlign.Center,
+                                )
+                                HoldButton(
+                                    icon = R.drawable.ic_plus,
+                                    description = stringResource(R.string.increase),
+                                    color = palette.ink.copy(alpha = 0.08f),
+                                    contentColor = palette.ink,
+                                    enabled = settings.fontSize < 32,
+                                    modifier = Modifier.size(40.dp),
+                                    onStep = { update(settings.copy(fontSize = (settings.fontSize + 1).coerceIn(14, 32))) },
+                                )
+                            }
+                        }
+                    }
+                    SettingSlider(
+                        label = stringResource(R.string.spacing_label),
+                        valueLabel = String.format(
+                            androidx.compose.ui.text.intl.Locale.current.platformLocale,
+                            "%.1f",
+                            settings.spacing / 10.0,
                         ),
-                        label = { Text(stringResource(label), style = MaterialTheme.typography.labelLarge) },
-                    )
+                        value = settings.spacing / 10f,
+                        range = 1.2f..2.0f,
+                        steps = 7,
+                        palette = palette,
+                        isActive = activeSlider == ActiveReaderSlider.SPACING,
+                        contentAlpha = sliderAlpha(ActiveReaderSlider.SPACING),
+                        onDraggingChanged = { onActiveSliderChange(ActiveReaderSlider.SPACING, it) },
+                    ) { update(settings.copy(spacing = (it * 10).roundToInt().coerceIn(12, 20))) }
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .graphicsLayer { alpha = chromeAlpha },
+                    ) {
+                        Text(
+                            stringResource(R.string.font_family),
+                            Modifier.padding(top = 8.dp, bottom = 6.dp),
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                            listOf(true to R.string.serif, false to R.string.sans).forEachIndexed { index, (serif, label) ->
+                                SegmentedButton(
+                                    selected = settings.serif == serif,
+                                    onClick = { update(settings.copy(serif = serif)) },
+                                    shape = SegmentedButtonDefaults.itemShape(index = index, count = 2),
+                                    colors = SegmentedButtonDefaults.colors(
+                                        activeContainerColor = palette.ink.copy(alpha = 0.10f),
+                                        activeContentColor = palette.ink,
+                                        activeBorderColor = palette.ink.copy(alpha = 0.28f),
+                                        inactiveContainerColor = Color.Transparent,
+                                        inactiveContentColor = palette.ink.copy(alpha = 0.72f),
+                                        inactiveBorderColor = palette.ink.copy(alpha = 0.20f),
+                                    ),
+                                    label = { Text(stringResource(label), style = MaterialTheme.typography.labelLarge) },
+                                )
+                            }
+                        }
+                    }
                 }
-            }
-
-            SectionTitle(stringResource(R.string.section_reading))
-            Text(
-                stringResource(R.string.reading_mode),
-                Modifier.padding(top = 2.dp, bottom = 6.dp),
-                style = MaterialTheme.typography.bodyLarge,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ReadingMode.entries.forEach { mode ->
-                    val selected = settings.mode == mode
-                    FilterChip(
-                        selected = selected,
-                        onClick = { selectMode(mode) },
-                        label = { Text(stringResource(mode.label), maxLines = 1) },
-                        shape = RoundedCornerShape(10.dp),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = selected,
-                            borderColor = palette.ink.copy(alpha = 0.20f),
-                            selectedBorderColor = palette.accent,
-                            borderWidth = 1.dp,
-                            selectedBorderWidth = 1.dp,
-                        ),
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = Color.Transparent,
-                            labelColor = palette.ink.copy(alpha = 0.72f),
-                            selectedContainerColor = palette.accent.copy(alpha = 0.16f),
-                            selectedLabelColor = palette.accent,
-                        ),
-                    )
+                SettingsTab.MARGINS -> {
+                    val marginsEnabled = settings.mode != ReadingMode.WORDS
+                    if (!marginsEnabled) {
+                        Text(
+                            stringResource(R.string.settings_margins_words_hint),
+                            color = palette.mutedInk,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                .graphicsLayer { alpha = chromeAlpha },
+                        )
+                    }
+                    SettingSlider(
+                        label = stringResource(R.string.settings_margin_side),
+                        valueLabel = stringResource(R.string.value_dp, settings.margins),
+                        value = settings.margins.toFloat(),
+                        range = 0f..48f,
+                        steps = 11,
+                        palette = palette,
+                        enabled = marginsEnabled,
+                        isActive = activeSlider == ActiveReaderSlider.SIDE_MARGIN,
+                        contentAlpha = sliderAlpha(ActiveReaderSlider.SIDE_MARGIN),
+                        onDraggingChanged = { onActiveSliderChange(ActiveReaderSlider.SIDE_MARGIN, it) },
+                    ) { update(settings.copy(margins = ((it / 4).roundToInt() * 4).coerceIn(0, 48))) }
+                    SettingSlider(
+                        label = stringResource(R.string.settings_margin_top),
+                        valueLabel = stringResource(R.string.value_dp, settings.topMargin),
+                        value = settings.topMargin.toFloat(),
+                        range = 0f..64f,
+                        steps = 15,
+                        palette = palette,
+                        enabled = marginsEnabled,
+                        isActive = activeSlider == ActiveReaderSlider.TOP_MARGIN,
+                        contentAlpha = sliderAlpha(ActiveReaderSlider.TOP_MARGIN),
+                        onDraggingChanged = { onActiveSliderChange(ActiveReaderSlider.TOP_MARGIN, it) },
+                    ) { update(settings.copy(topMargin = ((it / 4).roundToInt() * 4).coerceIn(0, 64))) }
+                    SettingSlider(
+                        label = stringResource(R.string.settings_margin_bottom),
+                        valueLabel = stringResource(R.string.value_dp, settings.bottomMargin),
+                        value = settings.bottomMargin.toFloat(),
+                        range = 0f..64f,
+                        steps = 15,
+                        palette = palette,
+                        enabled = marginsEnabled,
+                        isActive = activeSlider == ActiveReaderSlider.BOTTOM_MARGIN,
+                        contentAlpha = sliderAlpha(ActiveReaderSlider.BOTTOM_MARGIN),
+                        onDraggingChanged = { onActiveSliderChange(ActiveReaderSlider.BOTTOM_MARGIN, it) },
+                    ) { update(settings.copy(bottomMargin = ((it / 4).roundToInt() * 4).coerceIn(0, 64))) }
                 }
-            }
-            if (settings.mode == ReadingMode.WORDS) {
-                SettingSlider(
-                    label = stringResource(R.string.speed_label),
-                    valueLabel = stringResource(R.string.reading_speed, settings.wordsPerMinute),
-                    value = settings.wordsPerMinute.toFloat(),
-                    range = 100f..700f,
-                    steps = 23,
-                    ink = palette.ink,
-                ) { update(settings.copy(wordsPerMinute = ((it / 25).roundToInt() * 25).coerceIn(100, 700))) }
-            } else {
-                Text(
-                    stringResource(R.string.page_turning_label),
-                    Modifier.padding(top = 12.dp, bottom = 2.dp),
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-                SettingSwitchRow(
-                    label = stringResource(R.string.page_turn_edge_tap),
-                    description = stringResource(R.string.page_turn_edge_tap_hint),
-                    checked = settings.edgeTapNavigation,
-                    palette = palette,
-                ) { update(settings.copy(edgeTapNavigation = it)) }
-                SettingSwitchRow(
-                    label = stringResource(R.string.page_turn_volume_keys),
-                    description = stringResource(R.string.page_turn_volume_keys_hint),
-                    checked = settings.volumeKeyNavigation,
-                    palette = palette,
-                ) { update(settings.copy(volumeKeyNavigation = it)) }
+                SettingsTab.READING -> {
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .graphicsLayer { alpha = chromeAlpha },
+                    ) {
+                        Text(
+                            stringResource(R.string.reading_mode),
+                            Modifier.padding(top = 2.dp, bottom = 6.dp),
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ReadingMode.entries.forEach { mode ->
+                                val selected = settings.mode == mode
+                                val chipLabel = if (mode == ReadingMode.WORDS) R.string.mode_words_short else mode.label
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { selectMode(mode) },
+                                    label = { Text(stringResource(chipLabel), maxLines = 1) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = selected,
+                                        borderColor = palette.ink.copy(alpha = 0.20f),
+                                        selectedBorderColor = palette.accent,
+                                        borderWidth = 1.dp,
+                                        selectedBorderWidth = 1.dp,
+                                    ),
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = Color.Transparent,
+                                        labelColor = palette.ink.copy(alpha = 0.72f),
+                                        selectedContainerColor = palette.accent.copy(alpha = 0.16f),
+                                        selectedLabelColor = palette.accent,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    val context = LocalContext.current
+                    val systemBrightness = remember(settings.brightness == BRIGHTNESS_SYSTEM) {
+                        readSystemBrightnessPercent(context)
+                    }
+                    val isSystemBrightness = settings.brightness == BRIGHTNESS_SYSTEM
+                    val brightnessValue = if (isSystemBrightness) systemBrightness else settings.brightness
+                    SettingSlider(
+                        label = stringResource(R.string.settings_brightness_label),
+                        valueLabel = if (isSystemBrightness) {
+                            stringResource(R.string.settings_brightness_system)
+                        } else {
+                            stringResource(R.string.settings_brightness_value, settings.brightness)
+                        },
+                        value = brightnessValue.toFloat(),
+                        range = MIN_READER_BRIGHTNESS.toFloat()..MAX_READER_BRIGHTNESS.toFloat(),
+                        steps = 0,
+                        palette = palette,
+                        isActive = activeSlider == ActiveReaderSlider.BRIGHTNESS,
+                        contentAlpha = sliderAlpha(ActiveReaderSlider.BRIGHTNESS),
+                        actionLabel = if (!isSystemBrightness) stringResource(R.string.settings_brightness_auto) else null,
+                        onAction = if (!isSystemBrightness) {
+                            { update(settings.copy(brightness = BRIGHTNESS_SYSTEM)) }
+                        } else null,
+                        onDraggingChanged = { onActiveSliderChange(ActiveReaderSlider.BRIGHTNESS, it) },
+                    ) { update(settings.copy(brightness = it.roundToInt().coerceIn(MIN_READER_BRIGHTNESS, MAX_READER_BRIGHTNESS))) }
+                    if (settings.mode == ReadingMode.WORDS) {
+                        SettingSlider(
+                            label = stringResource(R.string.speed_label),
+                            valueLabel = stringResource(R.string.reading_speed, settings.wordsPerMinute),
+                            value = settings.wordsPerMinute.toFloat(),
+                            range = 100f..700f,
+                            steps = 23,
+                            palette = palette,
+                            isActive = activeSlider == ActiveReaderSlider.SPEED,
+                            contentAlpha = sliderAlpha(ActiveReaderSlider.SPEED),
+                            onDraggingChanged = { onActiveSliderChange(ActiveReaderSlider.SPEED, it) },
+                        ) { update(settings.copy(wordsPerMinute = ((it / 25).roundToInt() * 25).coerceIn(100, 700))) }
+                    } else {
+                        Column(
+                            Modifier.fillMaxWidth()
+                                .padding(horizontal = 12.dp)
+                                .graphicsLayer { alpha = chromeAlpha },
+                        ) {
+                            Text(
+                                stringResource(R.string.page_turning_label),
+                                Modifier.padding(top = 12.dp, bottom = 2.dp),
+                                style = MaterialTheme.typography.bodyLarge,
+                            )
+                            SettingSwitchRow(
+                                label = stringResource(R.string.page_turn_edge_tap),
+                                description = stringResource(R.string.page_turn_edge_tap_hint),
+                                checked = settings.edgeTapNavigation,
+                                palette = palette,
+                            ) { update(settings.copy(edgeTapNavigation = it)) }
+                            SettingSwitchRow(
+                                label = stringResource(R.string.page_turn_volume_keys),
+                                description = stringResource(R.string.page_turn_volume_keys_hint),
+                                checked = settings.volumeKeyNavigation,
+                                palette = palette,
+                            ) { update(settings.copy(volumeKeyNavigation = it)) }
+                        }
+                    }
+                }
             }
         }
     }
-}
-
-@Composable
-private fun ReadingPreview(settings: ReadingSettings, palette: ReaderPalette, modifier: Modifier = Modifier) {
-    val family = if (settings.serif) ComposeFontFamily.Serif else ComposeFontFamily.SansSerif
-    val size = settings.fontSize
-    val lineHeight = size * settings.spacing / 10f
-    Column(modifier.fillMaxWidth()) {
-        Text(
-            stringResource(R.string.reading_preview_label),
-            style = MaterialTheme.typography.labelMedium,
-            color = palette.mutedInk,
-        )
-        Spacer(Modifier.height(4.dp))
-        Box(
-            Modifier.fillMaxWidth().heightIn(max = 170.dp).clipToBounds(),
-        ) {
-            Text(
-                stringResource(R.string.reading_preview),
-                color = palette.ink,
-                fontFamily = family,
-                fontSize = size.sp,
-                lineHeight = lineHeight.sp,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = settings.margins.coerceAtMost(32).dp),
-            )
-            Box(
-                Modifier.matchParentSize().background(
-                    Brush.verticalGradient(0.55f to Color.Transparent, 1f to palette.background),
-                ),
-            )
-        }
-    }
-}
-
-@Composable
-private fun SectionTitle(text: String) {
-    Text(
-        text,
-        Modifier.padding(top = 14.dp, bottom = 4.dp),
-        style = MaterialTheme.typography.labelLarge,
-    )
 }
 
 @Composable
 private fun ThemeRow(settings: ReadingSettings, palette: ReaderPalette, select: (ReaderPalette) -> Unit) {
     val labels = listOf(R.string.paper, R.string.sepia, R.string.night, R.string.black)
-    Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+    Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
         ReaderPalette.entries.forEachIndexed { index, theme ->
             val selected = settings.palette == theme
             Column(
@@ -1511,24 +1770,77 @@ private fun SettingSlider(
     value: Float,
     range: ClosedFloatingPointRange<Float>,
     steps: Int,
-    ink: Color,
+    palette: ReaderPalette,
+    enabled: Boolean = true,
+    isActive: Boolean,
+    contentAlpha: Float,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    onDraggingChanged: (Boolean) -> Unit,
     onChange: (Float) -> Unit,
 ) {
-    Column(Modifier.padding(top = 6.dp)) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isDragged by interactionSource.collectIsDraggedAsState()
+    val latestDraggingChanged by rememberUpdatedState(onDraggingChanged)
+    LaunchedEffect(isDragged, enabled) {
+        latestDraggingChanged(enabled && isDragged)
+    }
+    DisposableEffect(Unit) {
+        onDispose { latestDraggingChanged(false) }
+    }
+    val backdrop by animateColorAsState(
+        targetValue = if (isActive) palette.background.copy(alpha = 0.92f) else Color.Transparent,
+        animationSpec = tween(140),
+        label = "reader slider backdrop",
+    )
+    val backdropBorder by animateColorAsState(
+        targetValue = if (isActive) palette.ink.copy(alpha = 0.14f) else Color.Transparent,
+        animationSpec = tween(140),
+        label = "reader slider border",
+    )
+    val shape = MaterialTheme.shapes.large
+    val effectiveAlpha = contentAlpha * if (enabled) 1f else 0.45f
+    Column(
+        Modifier.fillMaxWidth()
+            .padding(top = 4.dp)
+            .graphicsLayer { alpha = effectiveAlpha }
+            .clip(shape)
+            .background(backdrop)
+            .border(1.dp, backdropBorder, shape)
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+    ) {
         Row(
             Modifier.fillMaxWidth().padding(top = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(label, style = MaterialTheme.typography.bodyLarge)
-            Text(valueLabel, style = MaterialTheme.typography.bodyMedium, color = ink.copy(alpha = 0.68f))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (actionLabel != null && onAction != null && !isActive) {
+                    Text(
+                        actionLabel,
+                        color = palette.accent,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                            .background(palette.accent.copy(alpha = 0.12f))
+                            .clickable(enabled = enabled, onClick = onAction)
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+                Text(valueLabel, style = MaterialTheme.typography.bodyMedium, color = palette.ink.copy(alpha = 0.68f))
+            }
         }
         Slider(
             value = value.coerceIn(range.start, range.endInclusive),
             onValueChange = onChange,
+            enabled = enabled,
             valueRange = range,
             steps = steps,
-            colors = readerSliderColors(ink),
+            interactionSource = interactionSource,
+            colors = readerSliderColors(palette.ink),
         )
     }
 }

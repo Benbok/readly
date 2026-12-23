@@ -17,6 +17,8 @@
         <activity android:name=".feature.profile.ProfileActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".feature.reader.ReaderActivity" android:exported="false" />
         <activity android:name=".feature.reader.ComicReaderActivity" android:exported="false" />
+        <activity android:name=".feature.reader.PdfReaderActivity" android:exported="false" />
+        <service android:name=".data.library.PdfRenderService" android:exported="false" android:isolatedProcess="true" />
         <activity android:name=".feature.manga.MangaReaderActivity" android:exported="false" />
         <activity
             android:name=".MainActivity"
@@ -33,6 +35,7 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:scheme="content" />
+                <data android:mimeType="application/pdf" />
                 <data android:mimeType="application/epub+zip" />
                 <data android:mimeType="application/vnd.comicbook+zip" />
                 <data android:mimeType="application/x-cbz" />
@@ -68,6 +71,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
                 <data android:mimeType="application/epub+zip" />
                 <data android:mimeType="application/vnd.comicbook+zip" />
                 <data android:mimeType="application/x-cbz" />
